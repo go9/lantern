@@ -7,6 +7,8 @@ row insertion, bulk delete, type-aware inputs, foreign-key lookups, and fullscre
 
 **[Try the live demo →](https://lantern-demo.flickercloud.com)**
 
+[![Lantern table editor showing a Postgres schema, its tables and rows](https://raw.githubusercontent.com/go9/lantern/main/docs/images/table-editor.png)](https://lantern-demo.flickercloud.com/db)
+
 - **Drop-in** — one `live_component`, a stylesheet, and a JS hook. No Fluxon, no
   icon library, no design-system assumptions.
 - **Connection-agnostic** — point it at any Postgres via a `postgres://` URL, a
