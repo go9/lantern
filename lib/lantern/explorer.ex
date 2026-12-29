@@ -469,6 +469,10 @@ defmodule Lantern.Explorer do
 
   def handle_event("restore_sql_state", _params, socket), do: {:noreply, socket}
 
+  def handle_event("run_sql", %{"sql" => sql}, socket) when not is_binary(sql) do
+    {:noreply, assign(socket, :sql_error, "Expected a SQL statement.")}
+  end
+
   def handle_event("run_sql", %{"sql" => sql, "action" => "explain"}, socket) do
     run_workspace_sql(socket, "EXPLAIN #{String.trim_trailing(sql, ";")}")
   end
@@ -4370,9 +4374,10 @@ defmodule Lantern.Explorer do
           language={LiveCode.Languages.SQL}
           value={@sql_text}
           context={@editor_context}
-          diagnostics={if @sql_error, do: [%LiveCode.Diagnostic{message: @sql_error, severity: :error}], else: []}
           class="lt-sql-editor"
         />
+        <%!-- LiveCode owns an ignored DOM subtree. Keep server errors outside it. --%>
+        <div :if={@sql_error} class="lt-error" role="alert">{@sql_error}</div>
         <div class="lt-acts">
           <button
             id={"#{@dom_id}-run-sql"}

@@ -301,6 +301,26 @@ defmodule Lantern.ExplorerSecurityTest do
     assert {:ok, %{rows: [["Ada"], ["Grace"]]}} = Lantern.query(source, @table, sort_by: "name")
   end
 
+  test "a refused statement renders a separate alert outside the LiveCode editor" do
+    socket =
+      mount_grid(read_only: true)
+      |> event("set_view", %{"view" => "sql"})
+      |> event("run_sql", %{"sql" => "DELETE FROM #{@table}"})
+
+    html =
+      socket.assigns
+      |> Map.put(:myself, %Phoenix.LiveComponent.CID{cid: 1})
+      |> Map.put(:__changed__, nil)
+      |> Explorer.render()
+      |> Phoenix.HTML.Safe.to_iodata()
+      |> IO.iodata_to_binary()
+
+    assert html =~ ~r|</div>\s*<div class="lt-error" role="alert">[^<]*read-only transaction|
+
+    assert event(socket, "run_sql", %{"action" => "analyze", "sql" => %{}}).assigns.sql_error ==
+             "Expected a SQL statement."
+  end
+
   test "Analyze honors SQL-only read protection and reports the failed attempt" do
     socket = mount_grid(sql_mode: :read_only, on_query: &send(self(), &1))
     result = event(socket, "run_sql", %{"action" => "analyze", "sql" => "DELETE FROM #{@table}"})
