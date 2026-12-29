@@ -14,10 +14,11 @@ defmodule Lantern.ExplorerRowEditorTest do
   @parent "lantern_re_parent"
   @table "lantern_re_child"
   @enum "lantern_re_role"
+  @slots "lantern_re_slot"
 
   # One column per widget. `parent_id` and `owner_id` point at parents that the
   # capped lookup list (100 options) does not reach.
-  @columns ~w(parent_id owner_id role active flag meta born seen_at notes tags ratio)
+  @columns ~w(parent_id owner_id role active flag meta born seen_at notes tags ratio blob slot)
 
   setup_all do
     with_conn(fn conn ->
@@ -30,6 +31,9 @@ defmodule Lantern.ExplorerRowEditorTest do
         "INSERT INTO #{@parent} SELECT i, 'p' || lpad(i::text, 3, '0') FROM generate_series(1, 150) i",
         []
       )
+
+      Postgrex.query!(conn, "CREATE TABLE #{@slots} (at timestamptz PRIMARY KEY)", [])
+      Postgrex.query!(conn, "INSERT INTO #{@slots} VALUES ('2024-02-03 04:05:06.123456+00')", [])
 
       Postgrex.query!(
         conn,
@@ -47,6 +51,8 @@ defmodule Lantern.ExplorerRowEditorTest do
           notes text,
           tags text[],
           ratio numeric,
+          blob bytea,
+          slot timestamptz REFERENCES #{@slots}(at),
           title text
         )
         """,
@@ -65,9 +71,10 @@ defmodule Lantern.ExplorerRowEditorTest do
         conn,
         """
         INSERT INTO #{@table}
-          (parent_id, owner_id, role, active, flag, meta, born, seen_at, notes, tags, ratio, title)
+          (parent_id, owner_id, role, active, flag, meta, born, seen_at, notes, tags, ratio, blob, slot, title)
         VALUES (150, 149, 'member', false, false, '{"b": 1,  "a": [1, 2]}', '2024-02-03',
-                '2024-02-03 04:05:06.123456+00', E'line one\\r\\nline two', '{"a b","c,d"}', 'NaN', 'old')
+                '2024-02-03 04:05:06.123456+00', E'line one\\r\\nline two', '{"a b","c,d"}', 'NaN', '\\x0102',
+                '2024-02-03 04:05:06.123456+00', 'old')
         """,
         []
       )
@@ -102,13 +109,27 @@ defmodule Lantern.ExplorerRowEditorTest do
   test "a value staged earlier survives the next stage", %{socket: socket} do
     socket = event(socket, "edit_row", %{"index" => "0"})
 
-    params =
-      socket |> render() |> form_params() |> Map.merge(%{"active" => "true", "role" => "admin"})
+    staged = %{"active" => "true", "role" => "admin", "blob" => "\\x0304"}
+    params = socket |> render() |> form_params() |> Map.merge(staged)
 
     socket = socket |> event("save_row", params) |> stage_title("new")
 
     assert [%{changes: changes}] = socket.assigns.pending_changes
-    assert changes == %{"active" => "true", "role" => "admin", "title" => "new"}
+    assert changes == Map.put(staged, "title", "new")
+  end
+
+  test "setting a staged field back to its stored value unstages it", %{socket: socket} do
+    stage = fn socket, fields ->
+      socket = event(socket, "edit_row", %{"index" => "0"})
+      event(socket, "save_row", socket |> render() |> form_params() |> Map.merge(fields))
+    end
+
+    socket = stage.(socket, %{"active" => "true", "title" => "new"})
+    socket = stage.(socket, %{"active" => "false"})
+    assert [%{changes: changes}] = socket.assigns.pending_changes
+    assert changes == %{"title" => "new"}
+
+    assert stage.(socket, %{"title" => "old"}).assigns.pending_changes == []
   end
 
   test "an untouched insert form leaves every column to its default", %{socket: socket} do
@@ -207,6 +228,7 @@ defmodule Lantern.ExplorerRowEditorTest do
   defp drop(conn) do
     Postgrex.query!(conn, "DROP TABLE IF EXISTS #{@table}", [])
     Postgrex.query!(conn, "DROP TABLE IF EXISTS #{@parent}", [])
+    Postgrex.query!(conn, "DROP TABLE IF EXISTS #{@slots}", [])
     Postgrex.query!(conn, "DROP TYPE IF EXISTS #{@enum}", [])
   end
 

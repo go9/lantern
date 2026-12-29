@@ -2134,7 +2134,13 @@ defmodule Lantern.Explorer do
   ]
   defp chart_color(i), do: Enum.at(@chart_palette, rem(i, length(@chart_palette)))
 
-  defp upsert_pending_change(pending, %{action: :update, key: key, changes: changes} = change) do
+  # `reverted` are the columns submitted with their stored value: an earlier
+  # staged change to one of them is dropped.
+  defp upsert_pending_change(
+         pending,
+         %{action: :update, key: key, changes: changes} = change,
+         reverted
+       ) do
     {matches, others} =
       Enum.split_with(pending, fn
         %{action: :update, key: ^key} -> true
@@ -2144,9 +2150,10 @@ defmodule Lantern.Explorer do
     merged_changes =
       matches
       |> Enum.reduce(%{}, fn %{changes: existing}, acc -> Map.merge(acc, existing) end)
+      |> Map.drop(reverted)
       |> Map.merge(changes)
 
-    others ++ [%{change | changes: merged_changes}]
+    if merged_changes == %{}, do: others, else: others ++ [%{change | changes: merged_changes}]
   end
 
   defp quote_preview(name), do: ~s("#{String.replace(to_string(name), "\"", "\"\"")}")
@@ -2291,33 +2298,29 @@ defmodule Lantern.Explorer do
     # current value, so untouched fields (e.g. a microsecond-precision
     # timestamptz the input rendered as ms) don't round-trip through
     # truncation.
+    submitted = params |> Map.drop(["_index", "_target"]) |> Map.drop(pks)
+    fks = socket.assigns.fk_options
+
     changes =
-      params
-      |> Map.drop(["_index", "_target"])
-      |> Enum.reject(fn {col, _} -> col in pks end)
-      |> Enum.flat_map(&diff_field(&1, row, cols, col_meta))
-      |> Map.new()
+      submitted |> Enum.flat_map(&diff_field(&1, row, cols, col_meta, fks)) |> Map.new()
 
-    cond do
-      changes == %{} ->
-        {:noreply, socket |> assign(:editing, nil) |> clear_error()}
+    case validate_json_changes(changes, col_meta) do
+      :ok ->
+        change = %{action: :update, changes: changes, key: pk_key(row, cols, pks, col_meta)}
+        reverted = Map.keys(submitted) -- Map.keys(changes)
+        pending = upsert_pending_change(socket.assigns.pending_changes, change, reverted)
 
-      true ->
-        case validate_json_changes(changes, col_meta) do
-          :ok ->
-            change = %{action: :update, changes: changes, key: pk_key(row, cols, pks, col_meta)}
+        {:noreply,
+         socket
+         |> assign(
+           editing: nil,
+           pending_changes: pending,
+           show_pending_sql: pending != [] and socket.assigns.show_pending_sql
+         )
+         |> clear_error()}
 
-            {:noreply,
-             socket
-             |> assign(
-               editing: nil,
-               pending_changes: upsert_pending_change(socket.assigns.pending_changes, change)
-             )
-             |> clear_error()}
-
-          {:error, reason} ->
-            {:noreply, assign(socket, :error, reason)}
-        end
+      {:error, reason} ->
+        {:noreply, assign(socket, :error, reason)}
     end
   end
 
@@ -2341,12 +2344,12 @@ defmodule Lantern.Explorer do
 
   # Returns `[{col, value}]` (or `[]`) for a submitted form field, only when
   # the user actually changed it relative to the row's current display.
-  defp diff_field({col, submitted}, row, columns, col_meta) do
+  defp diff_field({col, submitted}, row, columns, col_meta, fk_options) do
     meta = col_meta[col]
     type = meta && meta[:type]
 
     cell = value_at(row, columns, col)
-    kind = field_kind(meta, cell)
+    kind = if fk_options[col], do: :fk, else: field_kind(meta, cell)
 
     original =
       case kind do
@@ -2390,7 +2393,7 @@ defmodule Lantern.Explorer do
   defp changed?(_kind, original, submitted),
     do: String.replace(original, ~r/\r\n?/, "\n") != String.replace(submitted, ~r/\r\n?/, "\n")
 
-  # The control a cell is edited with. field_input/1 and diff_field/4 share it,
+  # The control a cell is edited with. field_input/1 and diff_field/5 share it,
   # so the diff compares against what the control really showed.
   defp field_kind(meta, value) do
     kind =
@@ -3752,6 +3755,7 @@ defmodule Lantern.Explorer do
                   col={meta}
                   fk={@fk_options[col]}
                   value={val}
+                  staged={staged?}
                   null_label="Set NULL"
                 />
               </dd>
@@ -4610,12 +4614,17 @@ defmodule Lantern.Explorer do
   attr(:fk, :list, default: nil)
   attr(:value, :any, default: nil)
   attr(:null_label, :string, default: "∅")
+  attr(:staged, :boolean, default: false, doc: "value is a staged string, already formatted")
 
   defp field_input(assigns) do
     meta = assigns.col
 
     kind = if assigns.fk, do: :fk, else: field_kind(meta, assigns.value)
-    text = Coercion.edit_value(assigns.value, meta && meta[:type])
+
+    text =
+      if assigns.staged,
+        do: assigns.value || "",
+        else: Coercion.edit_value(assigns.value, meta && meta[:type])
 
     # A select submits its first option when none is selected, so every select
     # carries the current value, and a blank option whenever there is none.
