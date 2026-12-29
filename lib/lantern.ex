@@ -1060,7 +1060,11 @@ defmodule Lantern do
         op in [:eq, :neq, :gt, :lt, :gte, :lte, :contains] ->
           idx = length(params) + 1
           {sql_op, param} = filter_op(op, value)
-          {:cont, {parts ++ ["#{SQL.quote_ident(column)} #{sql_op} $#{idx}"], params ++ [param]}}
+          # ILIKE only takes text: an enum, number or uuid column is cast.
+          cast = if op == :contains, do: "::text", else: ""
+
+          {:cont,
+           {parts ++ ["#{SQL.quote_ident(column)}#{cast} #{sql_op} $#{idx}"], params ++ [param]}}
 
         true ->
           {:halt, {:error, "Invalid filter operator: #{inspect(op)}"}}

@@ -32,6 +32,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `.github/workflows/demo.yml` are removed from this repo. The live demo URL
   is unchanged.
 
+### Fixed
+
+- **The row editor no longer writes over a field nobody touched.** A
+  foreign-key select listed only the first 100 referenced rows, so a row
+  pointing past them showed ∅ and staged NULL (or, on a NOT NULL column, the
+  first option). Every select now carries the current value; multi-line text
+  gets a textarea instead of a text input that drops line breaks; `NaN` and
+  `Infinity` get a text input instead of a number input that blanks them; a
+  value staged earlier is shown again as staged. The add-row form no longer
+  submits the first option of a NOT NULL select, so column defaults apply.
+- **"contains" filter on enum, number and uuid columns** casts the column to
+  text instead of failing.
+- **Row panel values** are no longer drawn with the template's indentation.
+
 ## [0.7.0] - 2026-06-09
 
 ### Changed

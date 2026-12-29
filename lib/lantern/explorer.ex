@@ -2345,14 +2345,8 @@ defmodule Lantern.Explorer do
     meta = col_meta[col]
     type = meta && meta[:type]
 
-    kind =
-      cond do
-        meta && meta[:enum_values] -> :enum
-        meta -> Coercion.input_type(meta.type)
-        true -> :text
-      end
-
     cell = value_at(row, columns, col)
+    kind = field_kind(meta, cell)
 
     original =
       case kind do
@@ -2383,7 +2377,8 @@ defmodule Lantern.Explorer do
   end
 
   defp changed?(:decimal, original, submitted) do
-    with {a, ""} <- Decimal.parse(original),
+    with true <- original != submitted,
+         {a, ""} <- Decimal.parse(original),
          {b, ""} <- Decimal.parse(submitted) do
       not Decimal.equal?(a, b)
     else
@@ -2391,7 +2386,27 @@ defmodule Lantern.Explorer do
     end
   end
 
-  defp changed?(_kind, original, submitted), do: original != submitted
+  # A textarea hands line breaks back as LF or CRLF whatever the cell held.
+  defp changed?(_kind, original, submitted),
+    do: String.replace(original, ~r/\r\n?/, "\n") != String.replace(submitted, ~r/\r\n?/, "\n")
+
+  # The control a cell is edited with. field_input/1 and diff_field/4 share it,
+  # so the diff compares against what the control really showed.
+  defp field_kind(meta, value) do
+    kind =
+      cond do
+        meta && meta[:enum_values] -> :enum
+        meta -> Coercion.input_type(meta.type)
+        true -> :text
+      end
+
+    # A number input blanks what it cannot parse (NaN, Infinity) and would
+    # submit it as NULL, so those values get a text input.
+    if kind in [:integer, :decimal] and
+         not (Coercion.control_value(value, kind) =~ ~r/^(-?\d+(\.\d+)?([eE][-+]?\d+)?)?$/),
+       do: :text,
+       else: kind
+  end
 
   defp pk_key(row, columns, primary_keys, col_meta) do
     Map.new(primary_keys, fn pk ->
@@ -3728,7 +3743,7 @@ defmodule Lantern.Explorer do
               <small :if={staged?} class="lt-changed-tag">changed</small>
             </dt>
             <%= if col in @primary_keys do %>
-              <dd class={[is_nil(val) && "lt-null-text"]}>{render_cell(val, meta, @bytea_display)}</dd>
+              <dd class={[is_nil(val) && "lt-null-text"]}><span class="lt-row-val">{render_cell(val, meta, @bytea_display)}</span></dd>
             <% else %>
               <dd class="lt-row-dd-edit">
                 <.field_input
@@ -3774,7 +3789,7 @@ defmodule Lantern.Explorer do
               <% meta && meta.type in ["json", "jsonb"] and not is_nil(cell) -> %>
                 <pre class="lt-row-json"><code>{Phoenix.HTML.raw(highlight_json(pretty_json(cell)))}</code></pre>
               <% true -> %>
-                {render_cell(cell, meta, @bytea_display)}
+                <span class="lt-row-val">{render_cell(cell, meta, @bytea_display)}</span>
             <% end %>
           </dd>
         <% end %>
@@ -4599,40 +4614,45 @@ defmodule Lantern.Explorer do
   defp field_input(assigns) do
     meta = assigns.col
 
-    kind =
-      cond do
-        assigns.fk -> :fk
-        meta && meta[:enum_values] -> :enum
-        meta -> Coercion.input_type(meta.type)
-        true -> :text
-      end
+    kind = if assigns.fk, do: :fk, else: field_kind(meta, assigns.value)
+    text = Coercion.edit_value(assigns.value, meta && meta[:type])
 
-    assigns = assign(assigns, kind: kind, nullable: meta == nil or meta.nullable)
+    # A select submits its first option when none is selected, so every select
+    # carries the current value, and a blank option whenever there is none.
+    assigns =
+      assign(assigns,
+        kind: kind,
+        text: text,
+        nullable: meta == nil or meta.nullable,
+        blank: meta == nil or meta.nullable or is_nil(assigns.value)
+      )
 
     ~H"""
     <div class="lt-field">
       <%= case @kind do %>
         <% :fk -> %>
           <select form={@form} name={@name} aria-label={@name} class="lt-input">
-            <option :if={@nullable} value="" selected={is_nil(@value)}>∅</option>
-            <option
-              :for={{val, label} <- @fk}
-              value={val}
-              selected={Coercion.edit_value(@value) == val}
-            >
+            <option :if={@blank} value="" selected={is_nil(@value)}>∅</option>
+            <option :if={@value != nil and not List.keymember?(@fk, @text, 0)} value={@text} selected>
+              {@text}
+            </option>
+            <option :for={{val, label} <- @fk} value={val} selected={@value != nil and @text == val}>
               {label}
             </option>
           </select>
         <% :boolean -> %>
           <select form={@form} name={@name} aria-label={@name} class="lt-input">
-            <option :if={@nullable} value="" selected={is_nil(@value)}>∅</option>
-            <option value="true" selected={@value == true}>true</option>
-            <option value="false" selected={@value == false}>false</option>
+            <option :if={@blank} value="" selected={is_nil(@value)}>∅</option>
+            <option value="true" selected={@text == "true"}>true</option>
+            <option value="false" selected={@text == "false"}>false</option>
           </select>
         <% :enum -> %>
           <select form={@form} name={@name} aria-label={@name} class="lt-input">
-            <option :if={@nullable} value="" selected={is_nil(@value)}>∅</option>
-            <option :for={opt <- @col.enum_values} value={opt} selected={to_string(@value) == opt}>
+            <option :if={@blank} value="" selected={is_nil(@value)}>∅</option>
+            <option :if={@value != nil and @text not in @col.enum_values} value={@text} selected>
+              {@text}
+            </option>
+            <option :for={opt <- @col.enum_values} value={opt} selected={@text == opt}>
               {opt}
             </option>
           </select>
@@ -4698,12 +4718,22 @@ defmodule Lantern.Explorer do
             class="lt-field-picker"
           />
         <% _ -> %>
+          <%!-- A text input drops line breaks, so multi-line text gets a textarea. --%>
+          <textarea
+            :if={@text =~ ~r/[\r\n]/}
+            form={@form}
+            name={@name}
+            aria-label={@name}
+            rows="4"
+            class="lt-input"
+          >{Phoenix.HTML.Form.normalize_value("textarea", @text)}</textarea>
           <input
+            :if={not (@text =~ ~r/[\r\n]/)}
             type="text"
             form={@form}
             name={@name}
             aria-label={@name}
-            value={Coercion.edit_value(@value, @col && @col[:type])}
+            value={@text}
             class="lt-input"
           />
       <% end %>
