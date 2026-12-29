@@ -210,6 +210,117 @@ defmodule Lantern.ExplorerEventTest do
     assert socket.assigns.chart_column == nil
   end
 
+  test "lockable mode starts locked, requires confirm_unlock_text, and respects can_unlock" do
+    {:ok, socket} =
+      Explorer.update(
+        %{
+          source: Lantern.TestDB.url(),
+          id: "lt-lock",
+          lockable: true,
+          can_unlock: true,
+          target_label: "main",
+          confirm_unlock_text: "main",
+          allow_sql_workspace: true
+        },
+        empty_socket()
+      )
+
+    {:noreply, socket} = Explorer.handle_event("select_table", %{"table" => @table}, socket)
+    assert socket.assigns.locked == true
+
+    # Write events are refused while locked.
+    {:noreply, socket} = Explorer.handle_event("new_row", %{}, socket)
+    assert socket.assigns.inserting == false
+
+    # Write SQL is refused while locked.
+    {:noreply, socket} =
+      Explorer.handle_event("run_sql", %{"sql" => "DELETE FROM #{@table}"}, socket)
+
+    assert socket.assigns.sql_error =~ "read-only"
+
+    # Unlock requires typing the exact confirmation text.
+    {:noreply, socket} = Explorer.handle_event("ask_unlock", %{}, socket)
+    assert socket.assigns.dialog == :unlock
+
+    {:noreply, socket} = Explorer.handle_event("unlock", %{"confirm" => "wrong"}, socket)
+    assert socket.assigns.locked == true
+    assert socket.assigns.unlock_error =~ "main"
+
+    {:noreply, socket} = Explorer.handle_event("unlock", %{"confirm" => "main"}, socket)
+    assert socket.assigns.locked == false
+    assert socket.assigns.dialog == nil
+
+    # Once unlocked, writes work.
+    {:noreply, socket} = Explorer.handle_event("new_row", %{}, socket)
+    assert socket.assigns.inserting == true
+
+    # Re-locking clears editing/inserting.
+    {:noreply, socket} = Explorer.handle_event("lock", %{}, socket)
+    assert socket.assigns.locked == true
+    assert socket.assigns.inserting == false
+
+    # Non-managers (can_unlock: false) cannot unlock.
+    {:ok, socket} =
+      Explorer.update(
+        %{
+          source: Lantern.TestDB.url(),
+          id: "lt-lock",
+          lockable: true,
+          can_unlock: false
+        },
+        socket
+      )
+
+    {:noreply, socket} = Explorer.handle_event("ask_unlock", %{}, socket)
+    assert socket.assigns.dialog == nil
+    {:noreply, socket} = Explorer.handle_event("unlock", %{"confirm" => "main"}, socket)
+    assert socket.assigns.locked == true
+  end
+
+  test "on_change callback fires for each committed insert, update, and delete" do
+    test_pid = self()
+
+    {:ok, socket} =
+      Explorer.update(
+        %{
+          source: Lantern.TestDB.url(),
+          id: "lt-audit",
+          on_change: fn event -> send(test_pid, {:audit, event}) end
+        },
+        empty_socket()
+      )
+
+    {:noreply, socket} = Explorer.handle_event("select_table", %{"table" => @table}, socket)
+
+    # Insert
+    {:noreply, socket} = Explorer.handle_event("save_insert", %{"name" => "Alan"}, socket)
+    assert_receive {:audit, %{action: :insert, table: @table, details: %{values: %{"name" => "Alan"}}}}
+
+    # Stage an update + a delete, apply in one transaction -> one callback per change
+    {:noreply, socket} =
+      Explorer.handle_event("save_row", %{"_index" => "0", "name" => "Ada L."}, socket)
+
+    {:noreply, socket} = Explorer.handle_event("toggle_row", %{"index" => "1"}, socket)
+    {:noreply, socket} = Explorer.handle_event("delete_selected", %{}, socket)
+    {:noreply, _socket} = Explorer.handle_event("apply_pending", %{}, socket)
+
+    assert_receive {:audit, %{action: :update, table: @table, details: %{changes: %{"name" => "Ada L."}}}}
+    assert_receive {:audit, %{action: :delete, table: @table, details: %{keys: [_]}}}
+  end
+
+  test "unified Structure view, on-page New table, and SQL left-list navigation", %{socket: socket} do
+    {:noreply, socket} = Explorer.handle_event("set_view", %{"view" => "structure"}, socket)
+    assert socket.assigns.active_view == :structure
+    assert socket.assigns.table_info.name == @table
+
+    {:noreply, socket} = Explorer.handle_event("open_create_table", %{}, socket)
+    assert socket.assigns.active_view == :new_table
+    assert socket.assigns.dialog == nil
+
+    {:noreply, socket} = Explorer.handle_event("toggle_mobile_nav", %{}, socket)
+    assert socket.assigns.mobile_nav_open == true
+  end
+
   defp current_name(socket, row_index) do
     cols = socket.assigns.result_columns
     name_idx = Enum.find_index(cols, &(&1 == "name"))

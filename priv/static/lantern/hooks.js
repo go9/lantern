@@ -16,18 +16,14 @@ export const LanternGrid = {
     this.table = this.el.dataset.table
     this._dragMove = null
     this._dragUp = null
-    this.storageKey = `lantern:${this.el.id}:sql-state`
+    this._restoreSqlState()
 
-    try {
-      const stored = JSON.parse(localStorage.getItem(this.storageKey) || "{}")
-      this.pushEventTo(this.el, "restore_sql_state", {
-        saved_queries: stored.saved_queries || [],
-        sql_history: stored.sql_history || [],
-      })
-    } catch {}
-
-    this.handleEvent("lantern:persist-sql-state", ({ saved_queries, sql_history }) => {
-      localStorage.setItem(this.storageKey, JSON.stringify({ saved_queries, sql_history }))
+    this.handleEvent("lantern:persist-sql-state", ({ storage_key, saved_queries, sql_history }) => {
+      // LiveView broadcasts push events to every mounted grid.
+      if (storage_key !== this.el.dataset.storageKey) return
+      try {
+        localStorage.setItem(`lantern:${storage_key}:sql-state`, JSON.stringify({ saved_queries, sql_history }))
+      } catch {}
     })
 
     this.handleEvent("lantern:download", ({ filename, mime, content }) => {
@@ -116,26 +112,36 @@ export const LanternGrid = {
       ta.classList.toggle("lt-invalid", !ok)
     })
 
-    // Value peek: left-click a (CSS-truncated) data cell to see its full value
-    // in a small popover, pretty-printed for json/jsonb. The cell's textContent
-    // is always the full, un-truncated value, so we read it straight off.
+    // Close open <details class="lt-menu"> popovers on outside click or after a
+    // menu item click so dropdowns behave like crisp app popovers.
+    this._menuOutside = (e) => {
+      this.el.querySelectorAll("details.lt-menu[open]").forEach((menu) => {
+        if (!menu.contains(e.target)) menu.removeAttribute("open")
+      })
+    }
+    document.addEventListener("mousedown", this._menuOutside, true)
+    this.el.addEventListener("click", (e) => {
+      const item = e.target.closest("details.lt-menu .lt-menu-item")
+      if (item) {
+        item.closest("details.lt-menu")?.removeAttribute("open")
+      }
+    })
+
+    // Highlight the offending SQL token in LiveCode when Postgres reports an error.
+    this._markSqlError()
+
+    // Value peek: Alt+click a cell to peek its full formatted value in a popover
+    // (plain left-click opens the row side panel).
     this._cellPeekEl = null
     this.el.addEventListener("click", (e) => {
+      if (!e.altKey) return
       const cell = e.target.closest(".lt-td")
       if (!cell || !this.el.contains(cell)) return
-      // Don't hijack clicks on interactive children (FK links, edit buttons,
-      // inputs, the resize handle) — those have their own behavior.
       if (e.target.closest("button, a, input, select, label, .lt-resize")) return
-      // Don't fire while the user is selecting text inside the cell.
-      const sel = window.getSelection && window.getSelection()
-      if (sel && !sel.isCollapsed && sel.toString().trim() !== "") return
       const raw = (cell.textContent || "").trim()
       if (raw === "") return
-      // Peek JSON values always (to pretty-print them); peek other values only
-      // when the cell is actually clipped — a fully visible short value needs no
-      // popover.
-      const isJson = raw[0] === "{" || raw[0] === "["
-      if (!isJson && cell.scrollWidth <= cell.clientWidth + 1) return
+      e.preventDefault()
+      e.stopPropagation()
       this._showCellPeek(cell, raw)
     })
 
@@ -290,7 +296,37 @@ export const LanternGrid = {
     if (this._cellMenuEl) this._cellMenuEl.style.display = "none"
   },
 
+  _markSqlError() {
+    const wrap = this.el.querySelector(".lt-sql-wrap")
+    const token = wrap?.dataset.sqlErrorToken
+    if (!token) return
+    const code = wrap.querySelector("[data-livecode-highlight]")
+    if (!code) return
+    code.querySelectorAll(".lc-token").forEach((span) => {
+      if (span.textContent.trim().toLowerCase() === token.toLowerCase()) {
+        span.classList.add("lt-sql-bad")
+      }
+    })
+  },
+
+  _restoreSqlState() {
+    const key = this.el.dataset.storageKey
+    if (this.storageKey === key) return
+    this.storageKey = key
+    try {
+      const stored = JSON.parse(localStorage.getItem(`lantern:${key}:sql-state`) || "{}")
+      this.pushEventTo(this.el, "restore_sql_state", {
+        storage_key: key,
+        saved_queries: stored.saved_queries || [],
+        sql_history: stored.sql_history || [],
+      })
+    } catch {}
+  },
+
   updated() {
+    this._restoreSqlState()
+    this._markSqlError()
+
     // Drop stored widths when the user navigates to a different table — the
     // column names are different, so the old values are meaningless and would
     // grow unbounded across many table switches.
@@ -323,6 +359,7 @@ export const LanternGrid = {
     this._dragMove = null
     this._dragUp = null
 
+    document.removeEventListener("mousedown", this._menuOutside, true)
     document.removeEventListener("mousedown", this._cellPeekOutside, true)
     document.removeEventListener("keydown", this._cellPeekKey)
     window.removeEventListener("scroll", this._cellPeekScroll, true)

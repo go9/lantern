@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Refreshed Data workspace UI.** Single unified toolbar, left sidebar with
+  schema switcher, table search, estimated row counts beside tables, collapsible
+  enums, and SQL/saved queries/history; split row detail & editing panel beside
+  the grid; unified Structure view (table size, columns, constraints, indexes);
+  on-page New table creation; LiveCode-styled SQL workspace with schema-wide
+  completions and error token highlighting; bottom pending-changes bar; and a
+  phone layout that keeps the grid on the first screen with a browse toggle for
+  tables, enums, saved queries, and history.
+- **Host lock mode & audit callback hooks.** Added `:lockable`, `:locked`,
+  `:can_unlock`, `:target_label`, `:confirm_unlock_text`, `:notice`, and
+  `:on_change` assigns to `Lantern.Explorer` so host apps can gate mutations
+  behind an unlock dialog (optionally requiring confirmation text on protected
+  branches) and record every committed change.
+- **Data API additions.** `Lantern.table_stats/2` now includes `estimated_rows`,
+  `Lantern.run_query/3` returns `duration_ms`, and `Lantern.schema_columns/2`
+  lists columns across a schema for SQL completion.
+
 ### Changed
 
 - **Demo lives in [go9/lantern-demo](https://github.com/go9/lantern-demo).**

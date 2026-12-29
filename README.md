@@ -2,8 +2,12 @@
 
 An embeddable Postgres **table viewer and editor** for Phoenix LiveView. Hand
 it a database connection and drop the component into any LiveView — you get a
-schema selector, sidebar of tables, a sortable/filterable grid, inline editing,
-row insertion, bulk delete, type-aware inputs, foreign-key lookups, and fullscreen mode.
+schema selector, searchable table list with row counts, enums, saved queries and
+SQL history, a dense sortable/filterable grid with blue foreign-key links, a
+split row detail & editing panel beside the grid, a unified Structure view
+(table size, columns, constraints, indexes), on-page New table creation, a
+LiveCode-powered SQL workspace, quick charts, fullscreen mode, and a phone
+layout that keeps the grid on the first screen.
 
 **[Try the live demo →](https://lantern-demo.flickercloud.com)**
 
@@ -227,9 +231,8 @@ checked against an allowlist before anything touches the database:
 
 Lantern runs arbitrary reads and writes against the database you give it. By
 default, **the raw SQL filter input is hidden** (`allow_raw_filter: false`),
-because a literal SQL fragment appended after `WHERE` can execute data-
-modifying CTEs, sub-selects, and other arbitrary SQL under the connection
-role's privileges — that's an open SQL proxy in disguise.
+because a literal SQL fragment appended after `WHERE` can call functions and
+read other tables under the connection role's privileges.
 
 For operator-facing pages where you trust the user, opt in:
 
@@ -244,22 +247,98 @@ You are responsible for:
   untrusted user input — that turns your server into an open SQL proxy.
 - Only enabling `allow_raw_filter: true` in trusted operator contexts.
 
-Because the connection is operator-supplied, Lantern itself adds no extra
-sandboxing; the trust boundary is your auth layer.
-
 ### Read-only deployments
 
-For viewers you don't fully trust (a public dashboard, a support read-out),
-pass `read_only: true`:
-
 ```elixir
-<.live_component module={Lantern.Explorer} id="db" source={...} read_only={true} />
+<.live_component module={Lantern.Explorer} id="db" source={@reader_source} read_only={true} />
 ```
 
-It hides every write affordance (inline edit, row insert, bulk delete, and all
-DDL) **and** refuses the matching events server-side, and restricts the SQL
-workspace to `SELECT`/`EXPLAIN`. Browsing, filtering, sorting, foreign-key
-navigation, charts, and exports stay available.
+`read_only: true` hides write controls and refuses write events, even with
+`lockable: true`. Table reads (including filters and exact counts) always use
+read-only transactions. Workspace SQL uses the same protection when editing
+is locked, the host sets `read_only: true`, or `sql_mode: :read_only` is set.
+The latter affects only SQL. PostgreSQL enforces `SET LOCAL transaction_read_only = on`
+before the operator statement. The extended protocol accepts a single statement.
+The additional name filter rejects known side-effecting calls such as dblink,
+backend cancellation and set_config. It can also match comments and literals.
+
+Use a separate `:source` with a non-owner, non-superuser role granted only the
+required reads whenever possible. Restrict access to unsafe functions, extensions
+and external resources. A read-only transaction cannot prevent every external
+effect of a user-defined function. Keep arbitrary SQL disabled for untrusted users.
+
+### Query limits
+
+`Lantern.Explorer`, `Lantern.query/3` and `Lantern.run_query/3` accept the same
+positive integer options. For example, a direct read can use
+
+```elixir
+Lantern.run_query(source, "SELECT * FROM orders",
+  read_only: true, max_rows: 500, max_bytes: 8_000_000, statement_timeout: 5_000)
+```
+
+- `:max_rows` defaults to 500. Both functions return `:truncated` when more
+  rows were available. This limits returned rows, never the number of rows
+  affected by a write. The table grid uses pages of up to 50 rows.
+- `:max_bytes` defaults to 8,000,000. Lantern streams small batches and checks
+  their Erlang external term size. Exceeding the retained row budget aborts the
+  transaction. Postgrex must decode a batch before checking its size, so a
+  single large value can still use more memory.
+- `:statement_timeout` defaults to 5,000 milliseconds in PostgreSQL. The
+  transaction also has a client deadline five seconds longer.
+
+`run_query/3` allows writes by default for compatibility. Statements requiring
+execution outside a transaction cannot run in this workspace.
+
+### Lockable editing & audit logging
+
+For host apps that want safe-by-default browsing with explicit unlock (for
+example, managers only, locked until opened, typing the branch name on `main`)
+and an audit trail of every committed change, pass the host hooks:
+
+```elixir
+<.live_component
+  module={Lantern.Explorer}
+  id="db"
+  source={@source}
+  allow_sql_workspace={true}
+  sql_mode={:guarded}
+  lockable={true}
+  can_unlock={@is_manager}
+  target_label={@branch.name}
+  confirm_unlock_text={if @branch.primary?, do: @branch.name}
+  notice={if @branch.masked?, do: "Addresses and names are made up in this branch"}
+  storage_key={"#{@current_user.id}:#{@branch.id}"}
+  authorize_unlock={fn typed -> MyApp.Access.unlock(@current_user, @branch, typed) end}
+  on_lock={fn -> MyApp.Audit.lock(@current_user, @branch) end}
+  authorize_change={fn action -> MyApp.Access.check_write(@current_user, @branch, action) end}
+  on_query={fn query -> MyApp.Audit.query(@current_user, @branch, query) end}
+  on_change={fn event -> MyApp.Audit.change(@current_user, @branch, event.action, event.table) end}
+/>
+```
+
+| Assign | Default | Purpose |
+| --- | --- | --- |
+| `:lockable` | `false` | Starts editing locked (`Read only` toggle in the toolbar). While locked, every write affordance is hidden, all write events are refused server-side, and SQL runs in read-only transactions. |
+| `:locked` | `true` (when `:lockable`) | Initial or host-controlled lock state. Re-locks automatically if `:source` changes or `:can_unlock` becomes `false`. |
+| `:can_unlock` | `true` | When `false`, the lock button is disabled and server-side unlock is refused. |
+| `:target_label` | `nil` | Label for the target database/branch (e.g. `"staging"` or `"main"`), shown on the lock button, pending-changes bar, and confirmation dialogs. |
+| `:confirm_unlock_text` | `nil` | When set, the unlock dialog warns about production impact and requires typing this exact string before unlocking. |
+| `:notice` | `nil` | Optional subtle footer text (e.g. masked-branch notice). |
+| `:storage_key` | component id | String identifying user and branch for saved queries and SQL history. Rebuild the host JS bundle to use the updated hook. Browser storage persists after logout and remains accessible to same-origin scripts. |
+| `:authorize_unlock` | `nil` | Receives the trimmed confirmation string after the local check, or `""` if omitted. |
+| `:on_lock` | `nil` | Zero-argument callback when the user explicitly re-locks. The host handles navigation and implicit lock changes. |
+| `:authorize_change` | `nil` | Receives an action atom from the list below before each write, including each staged action before the batch, each column step and every writable workspace statement (`:sql`). |
+| `:on_query` | `nil` | Receives `%{sql: string, read_only: boolean, row_count: integer or nil}` for every authorized workspace attempt. Count is the number of returned rows, or nil on error. |
+| `:on_change` | `nil` | Optional 1-arity callback invoked after every committed mutation with `%{action: atom(), schema: String.t(), table: String.t() \| nil, details: map()}`. Actions: `:insert`, `:update`, `:delete`, `:create_table`, `:drop_table`, `:rename_table`, `:add_column`, `:alter_column`, `:rename_column`, `:drop_column`, `:drop_constraint`, `:create_index`, `:drop_index`, `:sql`. |
+
+Both authorization callbacks must return `:ok` or `{:error, message}` with a
+string message. Recheck current permissions there. Notification return values
+are ignored. Each committed column step fires separately. Every successful
+writable SQL statement, including a SELECT, fires both notifications with
+`on_change` details of `%{sql: sql, row_count: count}`. Avoid double-counting
+these in audit logs. Redact SQL literals and omit raw row values, changes and
+keys from persistent logs.
 
 ## Demo
 
@@ -272,6 +351,7 @@ To run the demo locally, see **[go9/lantern-demo](https://github.com/go9/lantern
 ```bash
 mix deps.get
 mix test                      # unit tests (no database needed)
+node --test test/lantern/hooks_test.mjs  # browser storage hook
 ```
 
 Integration tests run real Postgres round-trips and are excluded by default.
