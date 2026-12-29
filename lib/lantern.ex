@@ -38,7 +38,8 @@ defmodule Lantern do
           index_bytes: non_neg_integer(),
           total_size: String.t(),
           table_size: String.t(),
-          index_size: String.t()
+          index_size: String.t(),
+          estimated_rows: non_neg_integer()
         }
 
   @type table_info :: %{
@@ -139,7 +140,8 @@ defmodule Lantern do
       pg_indexes_size(c.oid) AS index_bytes,
       pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size,
       pg_size_pretty(pg_relation_size(c.oid)) AS table_size,
-      pg_size_pretty(pg_indexes_size(c.oid)) AS index_size
+      pg_size_pretty(pg_indexes_size(c.oid)) AS index_size,
+      GREATEST(c.reltuples::bigint, 0) AS estimated_rows
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
@@ -156,7 +158,8 @@ defmodule Lantern do
                              index_bytes,
                              total_size,
                              table_size,
-                             index_size
+                             index_size,
+                             estimated_rows
                            ] ->
            %{
              name: name,
@@ -165,7 +168,8 @@ defmodule Lantern do
              index_bytes: index_bytes,
              total_size: total_size,
              table_size: table_size,
-             index_size: index_size
+             index_size: index_size,
+             estimated_rows: estimated_rows
            }
          end)}
       end
@@ -204,6 +208,29 @@ defmodule Lantern do
   @spec columns(source(), String.t(), keyword()) :: {:ok, [column()]} | {:error, String.t()}
   def columns(source, table, opts \\ []) do
     Connection.run(source, fn conn -> fetch_columns(conn, schema_opt(opts), table) end)
+  end
+
+  @doc "Lists `{table, column, type}` descriptors for all base tables in a schema."
+  @spec schema_columns(source(), keyword()) ::
+          {:ok, [%{table: String.t(), name: String.t(), type: String.t()}]} | {:error, String.t()}
+  def schema_columns(source, opts \\ []) do
+    schema = schema_opt(opts)
+
+    sql = """
+    SELECT table_name, column_name, data_type
+    FROM information_schema.columns
+    WHERE table_schema = $1
+    ORDER BY table_name, ordinal_position
+    """
+
+    Connection.run(source, fn conn ->
+      with {:ok, %{rows: rows}} <- run_sql(conn, sql, [schema]) do
+        {:ok,
+         Enum.map(rows, fn [table, name, type] ->
+           %{table: table, name: name, type: type}
+         end)}
+      end
+    end)
   end
 
   @doc "Returns the ordered primary-key column names for a table (may be empty)."
@@ -272,10 +299,12 @@ defmodule Lantern do
   @spec run_query(source(), String.t(), keyword()) :: {:ok, map()} | {:error, String.t()}
   def run_query(source, sql, opts \\ []) when is_binary(sql) do
     params = Keyword.get(opts, :params, [])
+    started = System.monotonic_time(:millisecond)
 
     Connection.run(source, fn conn ->
       with {:ok, %{columns: columns, rows: rows}} <- run_sql(conn, sql, params) do
-        {:ok, %{columns: columns || [], rows: rows || []}}
+        duration_ms = max(0, System.monotonic_time(:millisecond) - started)
+        {:ok, %{columns: columns || [], rows: rows || [], duration_ms: duration_ms}}
       end
     end)
   end
@@ -580,7 +609,8 @@ defmodule Lantern do
       pg_indexes_size(c.oid) AS index_bytes,
       pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size,
       pg_size_pretty(pg_relation_size(c.oid)) AS table_size,
-      pg_size_pretty(pg_indexes_size(c.oid)) AS index_size
+      pg_size_pretty(pg_indexes_size(c.oid)) AS index_size,
+      GREATEST(c.reltuples::bigint, 0) AS estimated_rows
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')
@@ -589,7 +619,18 @@ defmodule Lantern do
     case run_sql(conn, sql, [schema, table]) do
       {:ok,
        %{
-         rows: [[name, total_bytes, table_bytes, index_bytes, total_size, table_size, index_size]]
+         rows: [
+           [
+             name,
+             total_bytes,
+             table_bytes,
+             index_bytes,
+             total_size,
+             table_size,
+             index_size,
+             estimated_rows
+           ]
+         ]
        }} ->
         {:ok,
          %{
@@ -599,7 +640,8 @@ defmodule Lantern do
            index_bytes: index_bytes,
            total_size: total_size,
            table_size: table_size,
-           index_size: index_size
+           index_size: index_size,
+           estimated_rows: estimated_rows
          }}
 
       {:ok, %{rows: []}} ->
@@ -638,6 +680,7 @@ defmodule Lantern do
              WHEN 'f' THEN 'FOREIGN KEY'
              WHEN 'u' THEN 'UNIQUE'
              WHEN 'c' THEN 'CHECK'
+             WHEN 'n' THEN 'NOT NULL'
              WHEN 'x' THEN 'EXCLUDE'
              ELSE con.contype::text
            END,

@@ -2,8 +2,12 @@
 
 An embeddable Postgres **table viewer and editor** for Phoenix LiveView. Hand
 it a database connection and drop the component into any LiveView — you get a
-schema selector, sidebar of tables, a sortable/filterable grid, inline editing,
-row insertion, bulk delete, type-aware inputs, foreign-key lookups, and fullscreen mode.
+schema selector, searchable table list with row counts, enums, saved queries and
+SQL history, a dense sortable/filterable grid with blue foreign-key links, a
+split row detail & editing panel beside the grid, a unified Structure view
+(table size, columns, constraints, indexes), on-page New table creation, a
+LiveCode-powered SQL workspace, quick charts, fullscreen mode, and a phone
+layout that keeps the grid on the first screen.
 
 **[Try the live demo →](https://lantern-demo.flickercloud.com)**
 
@@ -256,10 +260,42 @@ pass `read_only: true`:
 <.live_component module={Lantern.Explorer} id="db" source={...} read_only={true} />
 ```
 
-It hides every write affordance (inline edit, row insert, bulk delete, and all
+It hides every write affordance (row editing, row insert, bulk delete, and all
 DDL) **and** refuses the matching events server-side, and restricts the SQL
 workspace to `SELECT`/`EXPLAIN`. Browsing, filtering, sorting, foreign-key
 navigation, charts, and exports stay available.
+
+### Lockable editing & audit logging
+
+For host apps that want safe-by-default browsing with explicit unlock (for
+example, managers only, locked until opened, typing the branch name on `main`)
+and an audit trail of every committed change, pass the host hooks:
+
+```elixir
+<.live_component
+  module={Lantern.Explorer}
+  id="db"
+  source={@source}
+  allow_sql_workspace={true}
+  sql_mode={:guarded}
+  lockable={true}
+  can_unlock={@is_manager}
+  target_label={@branch.name}
+  confirm_unlock_text={if @branch.primary?, do: @branch.name}
+  notice={if @branch.masked?, do: "Addresses and names are made up in this branch"}
+  on_change={fn event -> MyApp.Audit.record!(@current_user, @branch, event) end}
+/>
+```
+
+| Assign | Default | Purpose |
+| --- | --- | --- |
+| `:lockable` | `false` | Starts editing locked (`Read only` toggle in the toolbar). While locked, every write affordance is hidden, all write events are refused server-side, and SQL accepts `SELECT`/`EXPLAIN` only. |
+| `:locked` | `true` (when `:lockable`) | Initial or host-controlled lock state. Re-locks automatically if `:source` changes or `:can_unlock` becomes `false`. |
+| `:can_unlock` | `true` | When `false`, the lock button is disabled and server-side unlock is refused. |
+| `:target_label` | `nil` | Label for the target database/branch (e.g. `"staging"` or `"main"`), shown on the lock button, pending-changes bar, and confirmation dialogs. |
+| `:confirm_unlock_text` | `nil` | When set, the unlock dialog warns about production impact and requires typing this exact string before unlocking. |
+| `:notice` | `nil` | Optional subtle footer text (e.g. masked-branch notice). |
+| `:on_change` | `nil` | Optional 1-arity callback invoked after every committed mutation with `%{action: atom(), schema: String.t(), table: String.t() \| nil, details: map()}`. Actions: `:insert`, `:update`, `:delete`, `:create_table`, `:drop_table`, `:rename_table`, `:add_column`, `:alter_column`, `:rename_column`, `:drop_column`, `:drop_constraint`, `:create_index`, `:drop_index`, `:sql`. |
 
 ## Demo
 

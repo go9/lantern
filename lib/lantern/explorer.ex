@@ -38,6 +38,22 @@ defmodule Lantern.Explorer do
       row insertion, bulk delete, and all DDL are hidden in the UI and refused
       server-side, and the SQL workspace accepts `SELECT`/`EXPLAIN` only.
       Default `false`. Useful for public or untrusted-viewer deployments.
+    * `:lockable` — when `true` (and `:read_only` is `false`), editing starts
+      locked behind a toolbar lock button (`Read only` / `Editing ...`). While
+      locked, all write controls are hidden, all write events are refused
+      server-side, and SQL is restricted to `SELECT`/`EXPLAIN`. Default `false`.
+    * `:locked` — initial lock state when `:lockable` is `true`. Default `true`.
+    * `:can_unlock` — when `false`, the lock button cannot be unlocked (e.g. for
+      non-managers) and server-side unlock is refused. Default `true`.
+    * `:target_label` — optional name of the active database/branch (e.g.
+      `"staging"` or `"main"`), shown on the lock button, pending-changes bar,
+      and confirmation dialogs.
+    * `:confirm_unlock_text` — optional string (e.g. `"main"`). When set, the
+      unlock dialog warns that changes reach production immediately and requires
+      typing this exact text before unlocking.
+    * `:notice` — optional subtle footer text (e.g. for masked branches).
+    * `:on_change` — optional 1-arity callback invoked after every committed
+      data or schema change with `%{action: atom, schema: String.t(), table: String.t() | nil, details: map}`.
 
   ## Styling
 
@@ -70,8 +86,9 @@ defmodule Lantern.Explorer do
     save_row save_insert delete_selected apply_pending discard_pending remove_pending
     new_row edit_row
     open_create_table create_table sync_new_table add_column_row remove_column_row
-    open_columns add_column alter_column rename_column drop_column drop_constraint
-    create_index drop_index open_rename_table rename_table drop_table
+    open_columns add_column alter_column rename_column update_column drop_column drop_constraint
+    create_index drop_index open_rename_table start_rename_table cancel_rename_table rename_table
+    open_drop_table drop_table
   )
 
   @impl true
@@ -79,18 +96,45 @@ defmodule Lantern.Explorer do
     source_changed? =
       socket.assigns[:loaded] == true and socket.assigns[:source] != assigns.source
 
+    lockable = Map.get(assigns, :lockable, false) == true
+    read_only = Map.get(assigns, :read_only, false) == true
+    can_unlock = Map.get(assigns, :can_unlock, true) == true
+
     socket =
       socket
       |> assign(:source, assigns.source)
       |> assign(:allow_raw_filter, Map.get(assigns, :allow_raw_filter, false))
       |> assign(:allow_sql_workspace, Map.get(assigns, :allow_sql_workspace, false))
-      |> assign(:read_only, Map.get(assigns, :read_only, false) == true)
+      |> assign(:read_only, read_only)
+      |> assign(:lockable, lockable)
+      |> assign(:can_unlock, can_unlock)
+      |> assign(:target_label, Map.get(assigns, :target_label, nil))
+      |> assign(:confirm_unlock_text, Map.get(assigns, :confirm_unlock_text, nil))
+      |> assign(:notice, Map.get(assigns, :notice, nil))
+      |> assign(:on_change, Map.get(assigns, :on_change, nil))
       |> assign(:sql_mode, normalize_sql_mode(Map.get(assigns, :sql_mode, :trusted)))
       |> assign(:title, Map.get(assigns, :title, "Data"))
       |> assign(:dom_id, Map.get(assigns, :id, "lantern"))
       |> assign(:class, Map.get(assigns, :class, nil))
       |> assign(:theme, normalize_theme(Map.get(assigns, :theme, :system)))
       |> assign(:style, Map.get(assigns, :style, nil))
+
+    # Re-lock whenever the host switches source, flips lockable on, or revokes can_unlock.
+    socket =
+      cond do
+        source_changed? or socket.assigns[:loaded] != true ->
+          locked = if lockable, do: Map.get(assigns, :locked, true) == true, else: false
+          assign(socket, :locked, locked)
+
+        not can_unlock and lockable ->
+          assign(socket, :locked, true)
+
+        Map.has_key?(assigns, :locked) ->
+          assign(socket, :locked, assigns.locked == true)
+
+        true ->
+          socket
+      end
 
     cond do
       # First mount, or `:source` swapped to a different database — load (or
@@ -154,20 +198,29 @@ defmodule Lantern.Explorer do
       |> assign(:inserting, false)
       |> assign(:open_row, nil)
       |> assign(:sidebar_open, true)
+      |> assign(:mobile_nav_open, false)
+      |> assign(:enums_open, false)
+      |> assign(:renaming_table, false)
+      |> assign(:show_pending_sql, false)
+      |> assign(:unlock_error, nil)
+      |> assign(:drop_error, nil)
+      |> assign(:schema_columns, [])
       |> assign(:fullscreen, false)
       |> assign(:dialog, nil)
       |> assign(:table_info, nil)
       |> assign(:active_view, :data)
       |> assign(:table_search, "")
-      |> assign(:safe_filters, [empty_filter()])
+      |> assign(:safe_filters, [])
       |> assign(:show_row_count, true)
       |> assign(:bytea_display, :hex)
-      |> assign(:editor_font_size, "14px")
+      |> assign(:editor_font_size, "12px")
       |> assign(:hidden_columns, MapSet.new())
       |> assign(:count_kind, :exact)
       |> assign(:sql_text, default_sql(selected_schema, selected))
       |> assign(:sql_columns, [])
       |> assign(:sql_rows, [])
+      |> assign(:sql_duration_ms, nil)
+      |> assign(:sql_chart_open, false)
       |> assign(:sql_error, nil)
       |> assign(:sql_history, [])
       |> assign(:saved_queries, [])
@@ -178,14 +231,14 @@ defmodule Lantern.Explorer do
       |> assign(:chart_label_column, nil)
       |> assign(:pending_changes, [])
       |> assign(:new_table_name, "")
-      |> assign(:new_columns, [])
+      |> assign(:new_columns, [empty_column(:first)])
       |> assign(:error, error)
 
     if selected, do: socket |> load_schema() |> load_rows(), else: socket
   end
 
   # ---------------------------------------------------------------------------
-  # Events — navigation
+  # Events — navigation & lock
   # ---------------------------------------------------------------------------
 
   @impl true
@@ -194,20 +247,116 @@ defmodule Lantern.Explorer do
     {:noreply, socket}
   end
 
+  def handle_event(event, _params, %{assigns: %{lockable: true, locked: true}} = socket)
+      when event in @write_events do
+    {:noreply, socket}
+  end
+
+  def handle_event("ask_unlock", _params, socket) do
+    if socket.assigns.lockable and socket.assigns.can_unlock and not socket.assigns.read_only do
+      {:noreply, assign(socket, dialog: :unlock, unlock_error: nil)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("unlock", params, socket) do
+    expected = socket.assigns.confirm_unlock_text
+    typed = params |> Map.get("confirm", "") |> String.trim()
+
+    cond do
+      not (socket.assigns.lockable and socket.assigns.can_unlock and not socket.assigns.read_only) ->
+        {:noreply, socket}
+
+      is_binary(expected) and expected != "" and typed != expected ->
+        {:noreply, assign(socket, :unlock_error, "Type #{expected} to continue.")}
+
+      true ->
+        {:noreply, assign(socket, locked: false, dialog: nil, unlock_error: nil)}
+    end
+  end
+
+  def handle_event("lock", _params, socket) do
+    if socket.assigns.lockable do
+      next_view = if socket.assigns.active_view == :new_table, do: :data, else: socket.assigns.active_view
+
+      {:noreply,
+       assign(socket,
+         locked: true,
+         editing: nil,
+         inserting: false,
+         renaming_table: false,
+         dialog: nil,
+         active_view: next_view
+       )}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("toggle_enums", _params, socket) do
+    {:noreply, assign(socket, :enums_open, not socket.assigns.enums_open)}
+  end
+
+  def handle_event("toggle_mobile_nav", _params, socket) do
+    {:noreply, assign(socket, :mobile_nav_open, not socket.assigns.mobile_nav_open)}
+  end
+
+  def handle_event("toggle_pending_sql", _params, socket) do
+    {:noreply, assign(socket, :show_pending_sql, not socket.assigns.show_pending_sql)}
+  end
+
+  def handle_event("toggle_sql_chart", _params, socket) do
+    {:noreply, assign(socket, :sql_chart_open, not socket.assigns.sql_chart_open)}
+  end
+
+  def handle_event("mobile_pick", %{"target" => "sql"}, socket) do
+    if sql_workspace_enabled?(socket) do
+      {:noreply, socket |> assign(active_view: :sql, mobile_nav_open: false) |> ensure_schema_columns()}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("mobile_pick", %{"target" => table}, socket) when is_binary(table) and table != "" do
+    handle_event("select_table", %{"table" => table}, assign(socket, :mobile_nav_open, false))
+  end
+
+  def handle_event("mobile_pick", _params, socket), do: {:noreply, socket}
+
+  def handle_event("copy_row_json", %{"index" => index}, socket) do
+    with {:ok, index} <- parse_index(index),
+         row when not is_nil(row) <- Enum.at(socket.assigns.rows, index) do
+      map =
+        row_to_map(
+          row,
+          socket.assigns.result_columns,
+          socket.assigns.result_columns,
+          socket.assigns.col_meta
+        )
+
+      {:noreply, push_event(socket, "lantern:copy", %{content: Jason.encode!(map, pretty: true)})}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
   def handle_event("select_schema", %{"schema" => schema}, socket) do
     schema = if schema in socket.assigns.schemas, do: schema, else: socket.assigns.selected_schema
 
     socket =
       socket
       |> assign(:selected_schema, schema)
+      |> assign(:schema_columns, [])
       |> assign(:sort_by, nil)
       |> assign(:sort_dir, :asc)
       |> assign(:where_clause, "")
-      |> assign(:safe_filters, [empty_filter()])
+      |> assign(:safe_filters, [])
       |> assign(:page, 0)
       |> assign(:selected, MapSet.new())
       |> assign(:editing, nil)
       |> assign(:inserting, false)
+      |> assign(:renaming_table, false)
       |> assign(:dialog, nil)
       |> reload_tables(nil)
 
@@ -219,18 +368,41 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("set_view", %{"view" => "structure"}, socket) do
-    {:noreply, socket |> assign(:active_view, :structure) |> load_table_info()}
+    {:noreply,
+     socket
+     |> assign(active_view: :structure, open_row: nil, editing: nil, inserting: false)
+     |> load_table_info()}
   end
 
   def handle_event("set_view", %{"view" => "data"}, socket) do
-    {:noreply, assign(socket, :active_view, :data)}
+    {:noreply, assign(socket, active_view: :data, mobile_nav_open: false)}
   end
 
   def handle_event("set_view", %{"view" => "sql"}, socket) do
     if sql_workspace_enabled?(socket) do
-      {:noreply, assign(socket, :active_view, :sql)}
+      {:noreply,
+       socket
+       |> assign(active_view: :sql, mobile_nav_open: false)
+       |> ensure_schema_columns()}
     else
       {:noreply, socket}
+    end
+  end
+
+  def handle_event("set_view", %{"view" => "new_table"}, socket) do
+    if write_blocked?(socket.assigns) do
+      {:noreply, socket}
+    else
+      {:noreply,
+       assign(socket,
+         active_view: :new_table,
+         new_table_name: "",
+         new_columns: [empty_column(:first)],
+         editing: nil,
+         inserting: false,
+         mobile_nav_open: false
+       )
+       |> clear_error()}
     end
   end
 
@@ -298,7 +470,10 @@ defmodule Lantern.Explorer do
   def handle_event("load_sql_query", %{"index" => index}, socket) do
     with {:ok, index} <- parse_index(index),
          query when not is_nil(query) <- Enum.at(socket.assigns.saved_queries, index) do
-      {:noreply, assign(socket, sql_text: query.sql, sql_error: nil)}
+      {:noreply,
+       socket
+       |> assign(active_view: :sql, sql_text: query.sql, sql_error: nil, mobile_nav_open: false)
+       |> ensure_schema_columns()}
     else
       _ -> {:noreply, socket}
     end
@@ -307,7 +482,10 @@ defmodule Lantern.Explorer do
   def handle_event("load_sql_history", %{"index" => index}, socket) do
     with {:ok, index} <- parse_index(index),
          sql when is_binary(sql) <- Enum.at(socket.assigns.sql_history, index) do
-      {:noreply, assign(socket, sql_text: sql, sql_error: nil)}
+      {:noreply,
+       socket
+       |> assign(active_view: :sql, sql_text: sql, sql_error: nil, mobile_nav_open: false)
+       |> ensure_schema_columns()}
     else
       _ -> {:noreply, socket}
     end
@@ -392,24 +570,34 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("select_table", %{"table" => table}, socket) do
+    next_view = if socket.assigns.active_view == :structure, do: :structure, else: :data
+
     socket =
       socket
       |> assign(:selected_table, table)
+      |> assign(:active_view, next_view)
+      |> assign(:mobile_nav_open, false)
+      |> assign(:renaming_table, false)
       |> assign(:sql_text, default_sql(socket.assigns.selected_schema, table))
       |> assign(:sql_columns, [])
       |> assign(:sql_rows, [])
+      |> assign(:sql_duration_ms, nil)
       |> assign(:sql_error, nil)
       |> assign(:sort_by, nil)
       |> assign(:sort_dir, :asc)
       |> assign(:where_clause, "")
-      |> assign(:safe_filters, [empty_filter()])
+      |> assign(:safe_filters, [])
       |> assign(:page, 0)
       |> assign(:selected, MapSet.new())
       |> assign(:editing, nil)
       |> assign(:inserting, false)
+      |> assign(:open_row, nil)
+      |> assign(:pending_changes, [])
       |> assign(:dialog, nil)
       |> load_schema()
       |> load_rows()
+
+    socket = if next_view == :structure, do: load_table_info(socket), else: socket
 
     {:noreply, socket}
   end
@@ -430,6 +618,21 @@ defmodule Lantern.Explorer do
     {:noreply, socket}
   end
 
+  def handle_event("add_filter_chip", %{"column" => column, "op" => op} = params, socket)
+      when is_binary(column) and column != "" do
+    value = Map.get(params, "value", "")
+
+    if op in ["is_null", "is_not_null"] or String.trim(value) != "" do
+      filter = %{column: column, op: op, value: value}
+      filters = socket.assigns.safe_filters ++ [filter]
+      {:noreply, socket |> assign(safe_filters: filters, page: 0) |> load_rows()}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("add_filter_chip", _params, socket), do: {:noreply, socket}
+
   def handle_event("safe_filters", params, socket) do
     filters = parse_filter_params(params)
     {:noreply, socket |> assign(safe_filters: filters, page: 0) |> load_rows()}
@@ -443,15 +646,14 @@ defmodule Lantern.Explorer do
     with {:ok, index} <- parse_index(index),
          true <- index < length(socket.assigns.safe_filters) do
       filters = List.delete_at(socket.assigns.safe_filters, index)
-      filters = if filters == [], do: [empty_filter()], else: filters
-      {:noreply, socket |> assign(:safe_filters, filters) |> load_rows()}
+      {:noreply, socket |> assign(safe_filters: filters, page: 0) |> load_rows()}
     else
       _ -> {:noreply, socket}
     end
   end
 
   def handle_event("clear_safe_filters", _params, socket) do
-    {:noreply, socket |> assign(safe_filters: [empty_filter()], page: 0) |> load_rows()}
+    {:noreply, socket |> assign(safe_filters: [], page: 0) |> load_rows()}
   end
 
   # Cell actions menu → "Filter by this value": replace the active filters with a
@@ -541,14 +743,17 @@ defmodule Lantern.Explorer do
       socket =
         socket
         |> assign(:selected_schema, schema)
+        |> assign(:schema_columns, [])
         |> assign(:tables, tables)
         |> assign(:table_stats, table_stats)
         |> assign(:views, views)
         |> assign(:enums, enums)
         |> assign(:selected_table, table)
+        |> assign(:active_view, :data)
         |> assign(:sql_text, default_sql(schema, table))
         |> assign(:sql_columns, [])
         |> assign(:sql_rows, [])
+        |> assign(:sql_duration_ms, nil)
         |> assign(:sql_error, nil)
         |> assign(:safe_filters, [%{column: fk_column, op: "eq", value: value}])
         |> assign(:where_clause, "")
@@ -556,6 +761,7 @@ defmodule Lantern.Explorer do
         |> assign(:sort_dir, :asc)
         |> assign(:page, 0)
         |> assign(:selected, MapSet.new())
+        |> assign(:pending_changes, [])
         |> assign(:dialog, nil)
         |> load_schema()
         |> load_rows()
@@ -661,7 +867,7 @@ defmodule Lantern.Explorer do
   def handle_event("edit_row", %{"index" => index}, socket) do
     with {:ok, index} <- parse_index(index),
          true <- index < length(socket.assigns.rows) do
-      {:noreply, assign(socket, editing: index, inserting: false)}
+      {:noreply, assign(socket, open_row: index, editing: index, inserting: false)}
     else
       _ -> {:noreply, socket}
     end
@@ -685,16 +891,32 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("apply_pending", _params, socket) do
+    pending = socket.assigns.pending_changes
+
     case Lantern.apply_changes(
            socket.assigns.source,
            socket.assigns.selected_table,
-           socket.assigns.pending_changes,
+           pending,
            schema: socket.assigns.selected_schema
          ) do
       {:ok, _count} ->
+        Enum.each(pending, fn
+          %{action: :update, key: key, changes: changes} ->
+            notify_change(socket, :update, socket.assigns.selected_table, %{
+              key: key,
+              changes: changes
+            })
+
+          %{action: :delete, keys: keys} ->
+            notify_change(socket, :delete, socket.assigns.selected_table, %{keys: keys})
+
+          _ ->
+            :ok
+        end)
+
         {:noreply,
          socket
-         |> assign(pending_changes: [], editing: nil, selected: MapSet.new())
+         |> assign(pending_changes: [], show_pending_sql: false, editing: nil, selected: MapSet.new())
          |> load_rows()
          |> clear_error()}
 
@@ -704,14 +926,19 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("discard_pending", _params, socket) do
-    {:noreply, assign(socket, pending_changes: [], editing: nil)}
+    {:noreply, assign(socket, pending_changes: [], show_pending_sql: false, editing: nil)}
   end
 
   def handle_event("remove_pending", %{"index" => index}, socket) do
     with {:ok, index} <- parse_index(index),
          true <- index < length(socket.assigns.pending_changes) do
+      next = List.delete_at(socket.assigns.pending_changes, index)
+
       {:noreply,
-       assign(socket, :pending_changes, List.delete_at(socket.assigns.pending_changes, index))}
+       assign(socket,
+         pending_changes: next,
+         show_pending_sql: if(next == [], do: false, else: socket.assigns.show_pending_sql)
+       )}
     else
       _ -> {:noreply, socket}
     end
@@ -742,7 +969,8 @@ defmodule Lantern.Explorer do
     case Lantern.insert(socket.assigns.source, socket.assigns.selected_table, values,
            schema: socket.assigns.selected_schema
          ) do
-      {:ok, _row} ->
+      {:ok, row} ->
+        notify_change(socket, :insert, socket.assigns.selected_table, %{values: values, row: row})
         {:noreply, socket |> assign(:inserting, false) |> load_rows() |> clear_error()}
 
       {:error, reason} ->
@@ -783,11 +1011,13 @@ defmodule Lantern.Explorer do
   def handle_event("open_create_table", _params, socket) do
     {:noreply,
      assign(socket,
-       dialog: :create_table,
+       active_view: :new_table,
+       dialog: nil,
        new_table_name: "",
        new_columns: [empty_column(:first)],
        editing: nil,
-       inserting: false
+       inserting: false,
+       mobile_nav_open: false
      )
      |> clear_error()}
   end
@@ -826,7 +1056,8 @@ defmodule Lantern.Explorer do
            schema: socket.assigns.selected_schema
          ) do
       :ok ->
-        {:noreply, reload_tables(socket, name)}
+        notify_change(socket, :create_table, name, %{columns: columns})
+        {:noreply, socket |> assign(active_view: :data, schema_columns: []) |> reload_tables(name)}
 
       {:error, reason} ->
         {:noreply,
@@ -835,21 +1066,19 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("open_table_info", _params, socket) do
-    case Lantern.table_info(socket.assigns.source, socket.assigns.selected_table,
-           schema: socket.assigns.selected_schema
-         ) do
-      {:ok, info} ->
-        {:noreply,
-         assign(socket, dialog: :table_info, table_info: info, editing: nil, inserting: false)
-         |> clear_error()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, :error, humanize(reason))}
-    end
+    {:noreply,
+     socket
+     |> assign(active_view: :structure, dialog: nil, editing: nil, inserting: false)
+     |> load_table_info()
+     |> clear_error()}
   end
 
   def handle_event("open_columns", _params, socket) do
-    {:noreply, assign(socket, dialog: :columns, editing: nil, inserting: false) |> clear_error()}
+    {:noreply,
+     socket
+     |> assign(active_view: :structure, dialog: nil, editing: nil, inserting: false)
+     |> load_table_info()
+     |> clear_error()}
   end
 
   def handle_event("add_column", params, socket) do
@@ -863,8 +1092,69 @@ defmodule Lantern.Explorer do
            schema: socket.assigns.selected_schema
          ) do
       :ok ->
-        # Keep the dialog open so several columns can be managed in one sitting.
-        {:noreply, socket |> load_schema() |> load_rows() |> clear_error()}
+        notify_change(socket, :add_column, socket.assigns.selected_table, %{column: column})
+
+        {:noreply,
+         socket
+         |> assign(:schema_columns, [])
+         |> load_schema()
+         |> load_rows()
+         |> load_table_info()
+         |> clear_error()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, :error, humanize(reason))}
+    end
+  end
+
+  # Unified per-column Apply in Structure view: handles rename, type change, and
+  # nullability in one action.
+  def handle_event("update_column", params, socket) do
+    from = Map.get(params, "from", "")
+    to = params |> Map.get("name", from) |> String.trim()
+    type = ddl_type(params)
+    nullable = Map.get(params, "nullable", "false") == "true"
+    meta = socket.assigns.col_meta[from]
+    source = socket.assigns.source
+    table = socket.assigns.selected_table
+    opts = [schema: socket.assigns.selected_schema]
+
+    result =
+      with :ok <-
+             if(to != "" and to != from,
+               do: Lantern.rename_column(source, table, from, to, opts),
+               else: :ok
+             ),
+           target_col = if(to != "", do: to, else: from),
+           :ok <-
+             if(is_nil(meta) or base_type(meta.type) != type,
+               do: Lantern.alter_column_type(source, table, target_col, type, opts),
+               else: :ok
+             ),
+           :ok <-
+             if(is_nil(meta) or meta.nullable != nullable,
+               do: Lantern.set_column_nullable(source, table, target_col, nullable, opts),
+               else: :ok
+             ) do
+        {:ok, target_col}
+      end
+
+    case result do
+      {:ok, target_col} ->
+        notify_change(socket, :alter_column, table, %{
+          from: from,
+          name: target_col,
+          type: type,
+          nullable: nullable
+        })
+
+        {:noreply,
+         socket
+         |> assign(:schema_columns, [])
+         |> load_schema()
+         |> load_rows()
+         |> load_table_info()
+         |> clear_error()}
 
       {:error, reason} ->
         {:noreply, assign(socket, :error, humanize(reason))}
@@ -898,7 +1188,19 @@ defmodule Lantern.Explorer do
 
     case result do
       :ok ->
-        {:noreply, socket |> load_schema() |> load_rows() |> load_table_info() |> clear_error()}
+        notify_change(socket, :alter_column, socket.assigns.selected_table, %{
+          column: column,
+          type: type,
+          nullable: nullable
+        })
+
+        {:noreply,
+         socket
+         |> assign(:schema_columns, [])
+         |> load_schema()
+         |> load_rows()
+         |> load_table_info()
+         |> clear_error()}
 
       {:error, reason} ->
         {:noreply, assign(socket, :error, humanize(reason))}
@@ -910,7 +1212,18 @@ defmodule Lantern.Explorer do
            schema: socket.assigns.selected_schema
          ) do
       :ok ->
-        {:noreply, socket |> load_schema() |> load_rows() |> clear_error()}
+        notify_change(socket, :rename_column, socket.assigns.selected_table, %{
+          from: from,
+          to: to
+        })
+
+        {:noreply,
+         socket
+         |> assign(:schema_columns, [])
+         |> load_schema()
+         |> load_rows()
+         |> load_table_info()
+         |> clear_error()}
 
       {:error, reason} ->
         {:noreply, assign(socket, :error, humanize(reason))}
@@ -922,7 +1235,15 @@ defmodule Lantern.Explorer do
            schema: socket.assigns.selected_schema
          ) do
       :ok ->
-        {:noreply, socket |> load_schema() |> load_rows() |> clear_error()}
+        notify_change(socket, :drop_column, socket.assigns.selected_table, %{column: column})
+
+        {:noreply,
+         socket
+         |> assign(:schema_columns, [])
+         |> load_schema()
+         |> load_rows()
+         |> load_table_info()
+         |> clear_error()}
 
       {:error, reason} ->
         {:noreply, assign(socket, :error, humanize(reason))}
@@ -934,6 +1255,10 @@ defmodule Lantern.Explorer do
            schema: socket.assigns.selected_schema
          ) do
       :ok ->
+        notify_change(socket, :drop_constraint, socket.assigns.selected_table, %{
+          constraint: constraint
+        })
+
         {:noreply, socket |> load_schema() |> load_table_info() |> clear_error()}
 
       {:error, reason} ->
@@ -943,15 +1268,21 @@ defmodule Lantern.Explorer do
 
   def handle_event("create_index", params, socket) do
     columns = params |> Map.get("columns", "") |> parse_column_list()
+    index_name = Map.get(params, "name", "")
 
     case Lantern.create_index(
            socket.assigns.source,
            socket.assigns.selected_table,
-           Map.get(params, "name", ""),
+           index_name,
            columns,
            schema: socket.assigns.selected_schema
          ) do
       :ok ->
+        notify_change(socket, :create_index, socket.assigns.selected_table, %{
+          name: index_name,
+          columns: columns
+        })
+
         {:noreply, socket |> load_table_info() |> clear_error()}
 
       {:error, reason} ->
@@ -962,6 +1293,7 @@ defmodule Lantern.Explorer do
   def handle_event("drop_index", %{"index" => index}, socket) do
     case Lantern.drop_index(socket.assigns.source, index, schema: socket.assigns.selected_schema) do
       :ok ->
+        notify_change(socket, :drop_index, socket.assigns.selected_table, %{index: index})
         {:noreply, socket |> load_table_info() |> clear_error()}
 
       {:error, reason} ->
@@ -970,36 +1302,67 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("open_rename_table", _params, socket) do
-    {:noreply,
-     assign(socket, dialog: :rename_table, editing: nil, inserting: false) |> clear_error()}
+    {:noreply, assign(socket, renaming_table: true, editing: nil, inserting: false) |> clear_error()}
+  end
+
+  def handle_event("start_rename_table", _params, socket) do
+    {:noreply, assign(socket, renaming_table: true, editing: nil, inserting: false) |> clear_error()}
+  end
+
+  def handle_event("cancel_rename_table", _params, socket) do
+    {:noreply, assign(socket, :renaming_table, false)}
   end
 
   def handle_event("rename_table", %{"name" => new_name}, socket) do
-    case Lantern.rename_table(socket.assigns.source, socket.assigns.selected_table, new_name,
+    old_name = socket.assigns.selected_table
+
+    case Lantern.rename_table(socket.assigns.source, old_name, new_name,
            schema: socket.assigns.selected_schema
          ) do
       :ok ->
-        {:noreply, reload_tables(socket, new_name)}
+        notify_change(socket, :rename_table, new_name, %{from: old_name, to: new_name})
+
+        {:noreply,
+         socket
+         |> assign(renaming_table: false, schema_columns: [])
+         |> reload_tables(new_name)}
 
       {:error, reason} ->
         {:noreply, assign(socket, :error, humanize(reason))}
     end
   end
 
-  def handle_event("drop_table", _params, socket) do
-    case Lantern.drop_table(socket.assigns.source, socket.assigns.selected_table,
-           schema: socket.assigns.selected_schema
-         ) do
-      :ok ->
-        {:noreply, reload_tables(socket, nil)}
+  def handle_event("open_drop_table", _params, socket) do
+    {:noreply, assign(socket, dialog: :drop_table, drop_error: nil)}
+  end
 
-      {:error, reason} ->
-        {:noreply, assign(socket, :error, humanize(reason))}
+  def handle_event("drop_table", params, socket) do
+    table = socket.assigns.selected_table
+
+    cond do
+      Map.has_key?(params, "confirm") and String.trim(params["confirm"] || "") != table ->
+        {:noreply, assign(socket, :drop_error, "Type #{table} to confirm.")}
+
+      true ->
+        case Lantern.drop_table(socket.assigns.source, table,
+               schema: socket.assigns.selected_schema
+             ) do
+          :ok ->
+            notify_change(socket, :drop_table, table, %{})
+
+            {:noreply,
+             socket
+             |> assign(dialog: nil, drop_error: nil, active_view: :data, schema_columns: [])
+             |> reload_tables(nil)}
+
+          {:error, reason} ->
+            {:noreply, assign(socket, :error, humanize(reason))}
+        end
     end
   end
 
   def handle_event("close_dialog", _params, socket) do
-    {:noreply, assign(socket, :dialog, nil)}
+    {:noreply, assign(socket, dialog: nil, unlock_error: nil, drop_error: nil)}
   end
 
   # ---------------------------------------------------------------------------
@@ -1067,12 +1430,21 @@ defmodule Lantern.Explorer do
     end
   end
 
+  defp ensure_schema_columns(%{assigns: %{schema_columns: []}} = socket) do
+    case Lantern.schema_columns(socket.assigns.source, schema: socket.assigns.selected_schema) do
+      {:ok, cols} -> assign(socket, :schema_columns, cols)
+      {:error, _} -> socket
+    end
+  end
+
+  defp ensure_schema_columns(socket), do: socket
+
   defp run_workspace_sql(socket, sql) do
     cond do
       not sql_workspace_enabled?(socket) ->
         {:noreply, socket}
 
-      (socket.assigns.read_only or socket.assigns.sql_mode == :read_only) and
+      (write_blocked?(socket.assigns) or socket.assigns.sql_mode == :read_only) and
           not read_only_sql?(sql) ->
         {:noreply, assign(socket, sql_text: sql, sql_error: "SQL workspace is in read-only mode")}
 
@@ -1080,33 +1452,25 @@ defmodule Lantern.Explorer do
         {:noreply, assign(socket, sql_text: sql, sql_pending: sql)}
 
       true ->
-        case Lantern.run_query(socket.assigns.source, sql) do
-          {:ok, %{columns: columns, rows: rows}} ->
-            history =
-              [sql | socket.assigns.sql_history]
-              |> Enum.uniq()
-              |> Enum.take(25)
-
-            {:noreply,
-             socket
-             |> assign(
-               sql_text: sql,
-               sql_columns: columns,
-               sql_rows: rows,
-               sql_error: nil,
-               sql_history: history
-             )
-             |> persist_sql_state()}
-
-          {:error, reason} ->
-            {:noreply, assign(socket, sql_text: sql, sql_error: humanize(reason))}
-        end
+        execute_workspace_sql(socket, sql)
     end
   end
 
   defp run_confirmed_sql(socket, sql) do
+    if write_blocked?(socket.assigns) and not read_only_sql?(sql) do
+      {:noreply, assign(socket, sql_text: sql, sql_error: "SQL workspace is in read-only mode")}
+    else
+      execute_workspace_sql(socket, sql)
+    end
+  end
+
+  defp execute_workspace_sql(socket, sql) do
     case Lantern.run_query(socket.assigns.source, sql) do
-      {:ok, %{columns: columns, rows: rows}} ->
+      {:ok, %{columns: columns, rows: rows} = result} ->
+        if not read_only_sql?(sql) do
+          notify_change(socket, :sql, nil, %{sql: sql, row_count: length(rows)})
+        end
+
         history =
           [sql | socket.assigns.sql_history]
           |> Enum.uniq()
@@ -1118,6 +1482,7 @@ defmodule Lantern.Explorer do
            sql_text: sql,
            sql_columns: columns,
            sql_rows: rows,
+           sql_duration_ms: Map.get(result, :duration_ms),
            sql_error: nil,
            sql_history: history
          )
@@ -1167,6 +1532,23 @@ defmodule Lantern.Explorer do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
+
+  defp write_blocked?(assigns),
+    do: assigns.read_only or (assigns.lockable and assigns.locked)
+
+  defp notify_change(%{assigns: %{on_change: cb}} = socket, action, table, details)
+       when is_function(cb, 1) do
+    cb.(%{
+      action: action,
+      schema: socket.assigns.selected_schema,
+      table: table,
+      details: details
+    })
+
+    :ok
+  end
+
+  defp notify_change(_socket, _action, _table, _details), do: :ok
 
   defp sql_workspace_enabled?(socket),
     do: socket.assigns.allow_sql_workspace and socket.assigns.sql_mode != :off
@@ -1225,8 +1607,16 @@ defmodule Lantern.Explorer do
   end
 
   defp sql_editor_context(assigns) do
-    columns = Enum.map(assigns.columns, &%{table: assigns.selected_table, name: &1.name})
-    tables = Enum.map(assigns.tables, &%{schema: assigns.selected_schema, name: &1})
+    columns =
+      case assigns.schema_columns do
+        [_ | _] = cols ->
+          cols
+
+        _ ->
+          Enum.map(assigns.columns, &%{table: assigns.selected_table, name: &1.name, type: &1.type})
+      end
+
+    tables = Enum.map(assigns.tables ++ assigns.views, &%{schema: assigns.selected_schema, name: &1})
 
     %{
       schemas: assigns.schemas,
@@ -1234,6 +1624,133 @@ defmodule Lantern.Explorer do
       columns: columns
     }
   end
+
+  defp sql_error_token(nil), do: nil
+
+  defp sql_error_token(error) when is_binary(error) do
+    case Regex.run(~r/(?:column|relation|at or near)\s+"([^"]+)"/i, error) do
+      [_, token] -> token
+      _ -> nil
+    end
+  end
+
+  defp format_number(n) when is_integer(n) do
+    n
+    |> Integer.to_string()
+    |> String.reverse()
+    |> String.replace(~r/(\d{3})(?=\d)/, "\\1,")
+    |> String.reverse()
+  end
+
+  defp format_number(other), do: to_string(other)
+
+  defp filter_op_label("contains"), do: "contains"
+  defp filter_op_label("eq"), do: "equals"
+  defp filter_op_label("neq"), do: "not equals"
+  defp filter_op_label("gt"), do: "greater than"
+  defp filter_op_label("lt"), do: "less than"
+  defp filter_op_label("is_null"), do: "is null"
+  defp filter_op_label("is_not_null"), do: "is not null"
+  defp filter_op_label(op), do: op
+
+  defp pending_update_for_row(pending_changes, row, cols, pks, col_meta) do
+    if pks == [] do
+      %{}
+    else
+      key = pk_key(row, cols, pks, col_meta)
+
+      Enum.reduce(pending_changes, %{}, fn
+        %{action: :update, key: ^key, changes: changes}, acc -> Map.merge(acc, changes)
+        _, acc -> acc
+      end)
+    end
+  end
+
+  defp pending_deleted_row?(pending_changes, row, cols, pks, col_meta) do
+    if pks == [] do
+      false
+    else
+      key = pk_key(row, cols, pks, col_meta)
+
+      Enum.any?(pending_changes, fn
+        %{action: :delete, keys: keys} -> key in keys
+        _ -> false
+      end)
+    end
+  end
+
+  defp pending_change_sql(%{action: :update, changes: changes, key: key}, schema, table) do
+    set_sql =
+      Enum.map_join(changes, ", ", fn {col, val} ->
+        "#{quote_preview(col)} = #{sql_literal_preview(val)}"
+      end)
+
+    where_sql =
+      Enum.map_join(key, " AND ", fn {col, val} ->
+        "#{quote_preview(col)} = #{sql_literal_preview(val)}"
+      end)
+
+    "UPDATE #{quote_preview(schema)}.#{quote_preview(table)} SET #{set_sql} WHERE #{where_sql};"
+  end
+
+  defp pending_change_sql(%{action: :delete, keys: keys}, schema, table) do
+    where_sql =
+      keys
+      |> Enum.take(5)
+      |> Enum.map_join(" OR ", fn key ->
+        "(" <>
+          Enum.map_join(key, " AND ", fn {col, val} ->
+            "#{quote_preview(col)} = #{sql_literal_preview(val)}"
+          end) <> ")"
+      end)
+
+    more = if length(keys) > 5, do: " /* +#{length(keys) - 5} more */", else: ""
+    "DELETE FROM #{quote_preview(schema)}.#{quote_preview(table)} WHERE #{where_sql}#{more};"
+  end
+
+  defp sql_literal_preview(nil), do: "NULL"
+
+  defp sql_literal_preview(val) do
+    escaped = val |> to_string() |> String.replace("'", "''") |> String.slice(0, 80)
+    "'#{escaped}'"
+  end
+
+  defp row_pk_display(row, cols, pks, col_meta) do
+    case pks do
+      [pk | _] ->
+        row
+        |> value_at(cols, pk)
+        |> Coercion.display(col_meta[pk] && col_meta[pk][:type])
+        |> to_string()
+        |> String.slice(0, 18)
+
+      _ ->
+        ""
+    end
+  end
+
+  defp range_label(page, page_size, rows, count, count_kind, is_view?) do
+    cond do
+      rows == [] ->
+        "0 rows"
+
+      is_view? ->
+        "#{page * page_size + 1}–#{page * page_size + length(rows)} of a view"
+
+      is_nil(count) ->
+        "#{page * page_size + 1}–#{page * page_size + length(rows)}"
+
+      count_kind == :exact ->
+        "#{page * page_size + 1}–#{page * page_size + length(rows)} of #{format_number(count)}"
+
+      true ->
+        "#{page * page_size + 1}–#{page * page_size + length(rows)} of about #{format_number(count)}"
+    end
+  end
+
+  defp target_suffix(nil, _prefix), do: ""
+  defp target_suffix("", _prefix), do: ""
+  defp target_suffix(label, prefix), do: " #{prefix} #{label}"
 
   defp default_sql(nil, _table), do: ""
   defp default_sql(_schema, nil), do: ""
@@ -1573,53 +2090,6 @@ defmodule Lantern.Explorer do
     others ++ [%{change | changes: merged_changes}]
   end
 
-  defp upsert_pending_change(pending, change), do: pending ++ [change]
-
-  defp pending_sql_preview(assigns) do
-    assigns.pending_changes
-    |> Enum.map_join("\n\n", fn
-      %{action: :update, changes: changes, key: key} ->
-        set_sql = changes |> Map.keys() |> Enum.map_join(", ", &"#{quote_preview(&1)} = ?")
-        where_sql = key |> Map.keys() |> Enum.map_join(" AND ", &"#{quote_preview(&1)} = ?")
-
-        params =
-          Enum.map_join(changes, "\n", fn {col, value} ->
-            "--   #{col}: #{preview_value(value)}"
-          end)
-
-        "UPDATE #{quote_preview(assigns.selected_schema)}.#{quote_preview(assigns.selected_table)} SET #{set_sql} WHERE #{where_sql};\n#{params}"
-
-      %{action: :delete, keys: keys} ->
-        key_preview = keys |> Enum.take(5) |> Enum.map_join("; ", &preview_key/1)
-        more = if length(keys) > 5, do: " …", else: ""
-
-        "DELETE FROM #{quote_preview(assigns.selected_schema)}.#{quote_preview(assigns.selected_table)} WHERE #{length(keys)} selected primary key row(s);\n--   #{key_preview}#{more}"
-    end)
-  end
-
-  defp pending_change_label(%{action: :update, changes: changes, key: key}) do
-    fields = changes |> Map.keys() |> Enum.join(", ")
-
-    values =
-      changes |> Enum.map_join("; ", fn {col, value} -> "#{col}=#{preview_value(value)}" end)
-
-    "Update #{fields} where #{preview_key(key)} — #{values}"
-  end
-
-  defp pending_change_label(%{action: :delete, keys: keys}),
-    do: "Delete #{length(keys)} selected row(s)"
-
-  defp preview_key(key), do: Enum.map_join(key, ", ", fn {k, v} -> "#{k}=#{preview_value(v)}" end)
-
-  defp preview_value(nil), do: "NULL"
-
-  defp preview_value(value) do
-    value
-    |> to_string()
-    |> String.replace(~r/\s+/, " ")
-    |> String.slice(0, 140)
-  end
-
   defp quote_preview(name), do: ~s("#{String.replace(to_string(name), "\"", "\"\"")}")
 
   defp export_sql_content("json", assigns) do
@@ -1882,10 +2352,6 @@ defmodule Lantern.Explorer do
   defp total_pages(count) when count <= 0, do: 1
   defp total_pages(count), do: div(count - 1, @page_size) + 1
 
-  defp row_count_label(nil, _kind), do: "Row count off"
-  defp row_count_label(count, :exact), do: "#{count} row(s)"
-  defp row_count_label(count, _kind), do: "~#{count} row(s)"
-
   defp page_label(page, nil, _kind), do: "Page #{page + 1}"
   defp page_label(page, pages, _kind), do: "Page #{page + 1} of #{pages}"
 
@@ -2040,44 +2506,44 @@ defmodule Lantern.Explorer do
     "Total #{stat.total_size} · Table #{stat.table_size} · Indexes #{stat.index_size}"
   end
 
-  defp dialog_title(:create_table), do: "New table"
-  defp dialog_title(:table_info), do: "Table info"
-  defp dialog_title(:columns), do: "Edit columns"
-  defp dialog_title(:rename_table), do: "Rename table"
-  defp dialog_title(_), do: ""
-
   # ---------------------------------------------------------------------------
   # Render
   # ---------------------------------------------------------------------------
 
   @impl true
   def render(assigns) do
+    blocked? = write_blocked?(assigns)
+    is_view? = assigns.selected_table in assigns.views
+    filtered_tables = Enum.filter(assigns.tables, &table_visible?(&1, assigns.table_search))
+    filtered_views = Enum.filter(assigns.views, &table_visible?(&1, assigns.table_search))
+
     assigns =
       assign(assigns,
-        # `editable` gates editing/deleting EXISTING rows — that needs a primary
-        # key to address a row. `insertable` gates ADDING rows, which a table can
-        # always do (a PK isn't required to INSERT), so it's on for any loaded
-        # table. A PK-less table is therefore insert-only: add rows, but no
-        # inline edit or delete. `:read_only` forces both off so the grid is
-        # browse-only (and DDL + write SQL are hidden/blocked too).
-        editable: assigns.primary_keys != [] and not assigns.read_only,
-        insertable: assigns.result_columns != [] and not assigns.read_only,
-        # The data-grid actions column carries the edit pencil (editable) and/or
-        # insert controls AND the row-detail expand button. The expand button is
-        # a read affordance available for every data row — including read-only —
-        # so the column must exist whenever there are rows to expand.
-        has_row_actions:
-          (assigns.primary_keys != [] and not assigns.read_only) or
-            (assigns.result_columns != [] and not assigns.read_only) or assigns.rows != [],
+        write_blocked?: blocked?,
+        is_view?: is_view?,
+        filtered_tables: filtered_tables,
+        filtered_views: filtered_views,
+        total_relation_count: length(assigns.tables) + length(assigns.views),
+        visible_relation_count: length(filtered_tables) + length(filtered_views),
+        editable: assigns.primary_keys != [] and not blocked? and not is_view?,
+        insertable: assigns.result_columns != [] and not blocked? and not is_view?,
+        sql_enabled?: assigns.allow_sql_workspace and assigns.sql_mode != :off,
+        active_filters: safe_filters(assigns.safe_filters),
         page_size: @page_size,
         pages: total_pages(assigns.count),
-        visible_result_columns: visible_columns(assigns.result_columns, assigns.hidden_columns)
+        visible_result_columns: visible_columns(assigns.result_columns, assigns.hidden_columns),
+        sql_error_token: sql_error_token(assigns.sql_error)
       )
 
     ~H"""
     <div
       id={@dom_id}
-      class={["lantern", @class, @fullscreen && "lt-fullscreen"]}
+      class={[
+        "lantern",
+        @class,
+        @fullscreen && "lt-fullscreen",
+        @lockable and not @locked and not @read_only && "lt-unlocked"
+      ]}
       data-theme={@theme}
       style={root_style(@editor_font_size, @style)}
       role="region"
@@ -2088,280 +2554,486 @@ defmodule Lantern.Explorer do
       phx-key="Escape"
       phx-target={@myself}
     >
-      <header class="lt-topbar">
-        <div class="lt-topbar-group">
-          <button
-            type="button"
-            class={["lt-iconbtn", @sidebar_open && "lt-iconbtn-on"]}
-            phx-click="toggle_sidebar"
-            phx-target={@myself}
-            title="Toggle tables"
-            aria-label="Toggle tables sidebar"
-            aria-pressed={to_string(@sidebar_open)}
-          >
-            <.icon name="hero-bars-3" class="lt-icon" />
-          </button>
-          <div class="lt-identity">
-            <.icon name="hero-table-cells" class="lt-icon lt-identity-icon" />
-            <span :if={@selected_table} class="lt-crumb">
-              <span class="lt-crumb-schema">{@selected_schema}</span>
-              <span class="lt-crumb-sep" aria-hidden="true">/</span>
-              <span class="lt-crumb-table">{@selected_table}</span>
-            </span>
-            <span :if={is_nil(@selected_table)} class="lt-crumb-table">{@title}</span>
-          </div>
-        </div>
-        <div class="lt-topbar-group">
-          <div :if={@allow_sql_workspace and @selected_table} class="lt-view-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={to_string(@active_view == :data)}
-              class={[@active_view == :data && "lt-active"]}
-              phx-click="set_view"
-              phx-value-view="data"
-              phx-target={@myself}
-            >
-              Data
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={to_string(@active_view == :sql)}
-              class={[@active_view == :sql && "lt-active"]}
-              phx-click="set_view"
-              phx-value-view="sql"
-              phx-target={@myself}
-            >
-              SQL
-            </button>
-          </div>
-          <details class="lt-menu lt-settings-menu">
-            <summary class="lt-iconbtn lt-menu-summary" title="Settings" aria-label="Settings">
-              <.icon name="hero-cog-6-tooth" class="lt-icon" />
-            </summary>
-            <form phx-change="settings" phx-target={@myself} class="lt-menu-panel lt-settings-panel">
-              <p class="lt-menu-heading">Display settings</p>
-              <label class="lt-settings-toggle">
-                <input type="hidden" name="show_row_count" value="false" />
-                <input type="checkbox" name="show_row_count" value="true" checked={@show_row_count} />
-                <span>Exact row count</span>
-              </label>
-              <label class="lt-settings-field">
-                <span>Bytea display</span>
-                <select name="bytea_display" class="lt-input">
-                  <option value="hex" selected={@bytea_display == :hex}>Hex</option>
-                  <option value="utf8" selected={@bytea_display == :utf8}>UTF-8</option>
+      <div class={["lt-ws", not @sidebar_open && "lt-noside"]}>
+        <aside :if={@sidebar_open} class={["lt-sidebar", @mobile_nav_open && "lt-mobile-open"]}>
+          <div class="lt-sidetop">
+            <div class="lt-side-row">
+              <form :if={@schemas != []} phx-change="select_schema" phx-target={@myself} class="lt-schema-form">
+                <select
+                  id={"#{@dom_id}-schema"}
+                  name="schema"
+                  class="lt-input lt-schema-select"
+                  aria-label="Schema"
+                >
+                  <option :for={schema <- @schemas} value={schema} selected={schema == @selected_schema}>
+                    {schema}
+                  </option>
                 </select>
-              </label>
-              <label class="lt-settings-field">
-                <span>Editor font size</span>
-                <select name="editor_font_size" class="lt-input">
-                  <option value="12px" selected={@editor_font_size == "12px"}>12px</option>
-                  <option value="14px" selected={@editor_font_size == "14px"}>14px</option>
-                  <option value="16px" selected={@editor_font_size == "16px"}>16px</option>
-                </select>
+              </form>
+              <button
+                :if={not @write_blocked?}
+                type="button"
+                class="lt-btn lt-btn-ic"
+                phx-click="open_create_table"
+                phx-target={@myself}
+                title="New table"
+                aria-label="New table"
+              >
+                <.icon name="hero-plus" class="lt-icon" />
+              </button>
+            </div>
+
+            <form phx-change="search_tables" phx-target={@myself} class="lt-search-form lt-hide-s">
+              <label class="lt-search">
+                <.icon name="hero-magnifying-glass" class="lt-icon" />
+                <input
+                  type="search"
+                  name="q"
+                  value={@table_search}
+                  placeholder="Search tables"
+                  aria-label="Search tables"
+                  class="lt-input"
+                />
               </label>
             </form>
-          </details>
-          <button
-            type="button"
-            class={["lt-iconbtn", @fullscreen && "lt-iconbtn-on"]}
-            phx-click="toggle_fullscreen"
-            phx-target={@myself}
-            title={if @fullscreen, do: "Exit fullscreen (Esc)", else: "Fullscreen"}
-            aria-label={if @fullscreen, do: "Exit fullscreen", else: "Enter fullscreen"}
-          >
-            <.icon
-              name={if @fullscreen, do: "hero-arrows-pointing-in", else: "hero-arrows-pointing-out"}
-              class="lt-icon"
-            />
-          </button>
-        </div>
-      </header>
 
-      <div :if={@error} class="lt-error">{@error}</div>
-
-      <div class="lt-body">
-        <aside :if={@sidebar_open} class="lt-sidebar">
-          <div class="lt-sidebar-head">
-            <span class="lt-sidebar-title">Tables</span>
-            <button
-              :if={not @read_only}
-              type="button"
-              class="lt-iconbtn"
-              phx-click="open_create_table"
-              phx-target={@myself}
-              title="New table"
-              aria-label="Create a new table"
-            >
-              <.icon name="hero-plus" class="lt-icon" />
-            </button>
+            <div class="lt-mobile-bar lt-only-s">
+              <form phx-change="mobile_pick" phx-target={@myself} class="lt-mobile-pick-form">
+                <select name="target" class="lt-input lt-mono" aria-label="Table or SQL">
+                  <option :if={@sql_enabled?} value="sql" selected={@active_view == :sql}>SQL</option>
+                  <option
+                    :for={t <- @tables ++ @views}
+                    value={t}
+                    selected={@active_view != :sql and t == @selected_table}
+                  >
+                    {t}
+                  </option>
+                </select>
+              </form>
+              <button
+                type="button"
+                class={["lt-btn lt-btn-ic", @mobile_nav_open && "lt-btn-on"]}
+                phx-click="toggle_mobile_nav"
+                phx-target={@myself}
+                aria-expanded={to_string(@mobile_nav_open)}
+                aria-label="Browse tables, enums and queries"
+                title="Browse tables, enums and queries"
+              >
+                <.icon name="hero-bars-3" class="lt-icon" />
+              </button>
+            </div>
           </div>
-          <form :if={length(@schemas) > 1} phx-change="select_schema" phx-target={@myself} class="lt-schema-form">
-            <label class="lt-sidebar-title" for={"#{@dom_id}-schema"}>Schema</label>
-            <select id={"#{@dom_id}-schema"} name="schema" class="lt-input lt-schema-select">
-              <option :for={schema <- @schemas} value={schema} selected={schema == @selected_schema}>
-                {schema}
-              </option>
-            </select>
-          </form>
-          <form phx-change="search_tables" phx-target={@myself} class="lt-search-form">
-            <input type="text" name="q" value={@table_search} placeholder="Search tables…" class="lt-input" />
-          </form>
-          <nav class="lt-table-list">
+
+          <div class="lt-sidebar-list">
+            <form phx-change="search_tables" phx-target={@myself} class="lt-search-form lt-only-s lt-mobile-search">
+              <label class="lt-search">
+                <.icon name="hero-magnifying-glass" class="lt-icon" />
+                <input
+                  type="search"
+                  name="q"
+                  value={@table_search}
+                  placeholder="Search tables"
+                  aria-label="Search tables"
+                  class="lt-input"
+                />
+              </label>
+            </form>
+
+            <div class="lt-cap">
+              <span>Tables</span>
+              <span class="lt-sp"></span>
+              <span :if={@total_relation_count > 0} class="lt-num">
+                {@visible_relation_count} of {@total_relation_count}
+              </span>
+            </div>
+
             <button
-              :for={t <- Enum.filter(@tables, &table_visible?(&1, @table_search))}
+              :for={t <- @filtered_tables}
               type="button"
-              class={["lt-table-item", t == @selected_table && "lt-active"]}
+              class={["lt-table-item", @active_view not in [:sql, :new_table] and t == @selected_table && "lt-active"]}
+              aria-current={@active_view not in [:sql, :new_table] and t == @selected_table && "true"}
               phx-click="select_table"
               phx-value-table={t}
               phx-target={@myself}
               title={table_size_title(@table_stats[t])}
             >
-              <span class="lt-table-name">{t}</span>
-              <span :if={@table_stats[t]} class="lt-table-size">{@table_stats[t].total_size}</span>
+              <.icon name="hero-table-cells" class="lt-icon" />
+              <span class="lt-table-name lt-mono">{t}</span>
+              <span :if={@table_stats[t]} class="lt-ct lt-num">
+                {format_number(@table_stats[t].estimated_rows)}
+              </span>
             </button>
-          </nav>
-          <details :if={@views != []} class="lt-sidebar-section">
-            <summary>Views ({length(@views)})</summary>
-            <div class="lt-sidebar-meta-list">
-              <span :for={view <- @views} class="lt-sidebar-meta-item">{view}</span>
+
+            <button
+              :for={v <- @filtered_views}
+              type="button"
+              class={["lt-table-item", @active_view not in [:sql, :new_table] and v == @selected_table && "lt-active"]}
+              aria-current={@active_view not in [:sql, :new_table] and v == @selected_table && "true"}
+              phx-click="select_table"
+              phx-value-table={v}
+              phx-target={@myself}
+            >
+              <.icon name="hero-eye" class="lt-icon" />
+              <span class="lt-table-name lt-mono">{v}</span>
+              <span class="lt-ct">View</span>
+            </button>
+
+            <div :if={@visible_relation_count == 0 and @total_relation_count > 0} class="lt-cap">
+              No table has that name.
             </div>
-          </details>
-          <details :if={@enums != []} class="lt-sidebar-section">
-            <summary>Enums ({length(@enums)})</summary>
-            <div class="lt-sidebar-meta-list">
-              <span :for={enum <- @enums} class="lt-sidebar-meta-item" title={Enum.join(enum.values, ", ")}>{enum.name}</span>
+
+            <button
+              :if={@enums != []}
+              type="button"
+              class="lt-cap lt-fold"
+              phx-click="toggle_enums"
+              phx-target={@myself}
+              aria-expanded={to_string(@enums_open)}
+            >
+              <.icon
+                name={if @enums_open, do: "hero-chevron-down", else: "hero-chevron-right"}
+                class="lt-icon lt-icon-xs"
+              />
+              <span>Enums</span>
+              <span class="lt-sp"></span>
+              <span class="lt-num">{length(@enums)}</span>
+            </button>
+            <div :if={@enums_open} :for={enum <- @enums} class="lt-enum">
+              <span class="lt-mono">{enum.name}</span>
+              <span class="lt-mu">{Enum.join(enum.values, ", ")}</span>
             </div>
-          </details>
+
+            <div :if={@sql_enabled?} class="lt-cap lt-cap-gap">Queries</div>
+            <button
+              :if={@sql_enabled?}
+              type="button"
+              class={["lt-table-item", @active_view == :sql && "lt-active"]}
+              aria-current={@active_view == :sql && "true"}
+              phx-click="set_view"
+              phx-value-view="sql"
+              phx-target={@myself}
+            >
+              <.icon name="hero-command-line" class="lt-icon" />
+              <span class="lt-table-name">SQL</span>
+            </button>
+
+            <div
+              :if={@sql_enabled?}
+              :for={{query, i} <- Enum.with_index(@saved_queries)}
+              class="lt-saved-row"
+            >
+              <button
+                type="button"
+                class="lt-table-item lt-table-item-indent"
+                phx-click="load_sql_query"
+                phx-value-index={i}
+                phx-target={@myself}
+              >
+                <span class="lt-table-name lt-mu">{query.name}</span>
+              </button>
+              <button
+                type="button"
+                class="lt-btn lt-btn-ghost lt-btn-ic"
+                phx-click="delete_sql_query"
+                phx-value-index={i}
+                phx-target={@myself}
+                aria-label={"Delete saved query #{query.name}"}
+              >
+                <.icon name="hero-x-mark" class="lt-icon" />
+              </button>
+            </div>
+
+            <div :if={@sql_enabled? and @sql_history != []} class="lt-cap">History</div>
+            <button
+              :if={@sql_enabled?}
+              :for={{sql, i} <- Enum.with_index(@sql_history)}
+              type="button"
+              class="lt-table-item lt-table-item-indent"
+              phx-click="load_sql_history"
+              phx-value-index={i}
+              phx-target={@myself}
+              title={sql}
+            >
+              <span class="lt-table-name lt-mono lt-mu">
+                {sql |> String.replace(~r/\s+/, " ") |> String.slice(0, 80)}
+              </span>
+            </button>
+          </div>
         </aside>
 
-        <div class="lt-content">
-          <div :if={is_nil(@selected_table)} class="lt-empty">
-            Select a table to browse and edit its rows.
-          </div>
+        <div class="lt-main">
+          <div :if={@error} class="lt-error" role="alert">{@error}</div>
 
-          <div :if={@selected_table} class="lt-main">
-            <div :if={@active_view == :data and @pending_changes != []} class="lt-pending-bar">
-              <div>
-                <strong>{length(@pending_changes)} pending change(s)</strong>
-                <p>Review generated SQL before applying. Changes save in one transaction.</p>
+          <%= cond do %>
+            <% @active_view == :sql and @sql_enabled? -> %>
+              <.sql_view
+                dom_id={@dom_id}
+                sidebar_open={@sidebar_open}
+                write_blocked?={@write_blocked?}
+                sql_mode={@sql_mode}
+                target_label={@target_label}
+                lockable={@lockable}
+                locked={@locked}
+                can_unlock={@can_unlock}
+                read_only={@read_only}
+                show_row_count={@show_row_count}
+                bytea_display={@bytea_display}
+                editor_font_size={@editor_font_size}
+                fullscreen={@fullscreen}
+                sql_text={@sql_text}
+                sql_error={@sql_error}
+                sql_error_token={@sql_error_token}
+                sql_columns={@sql_columns}
+                sql_rows={@sql_rows}
+                sql_duration_ms={@sql_duration_ms}
+                sql_query_name={@sql_query_name}
+                sql_chart_open={@sql_chart_open}
+                chart_kind={@chart_kind}
+                editor_context={sql_editor_context(assigns)}
+                myself={@myself}
+              />
+            <% @active_view == :new_table and not @write_blocked? -> %>
+              <.new_table_view
+                selected_schema={@selected_schema}
+                new_table_name={@new_table_name}
+                new_columns={@new_columns}
+                lockable={@lockable}
+                locked={@locked}
+                can_unlock={@can_unlock}
+                read_only={@read_only}
+                target_label={@target_label}
+                show_row_count={@show_row_count}
+                bytea_display={@bytea_display}
+                editor_font_size={@editor_font_size}
+                fullscreen={@fullscreen}
+                myself={@myself}
+              />
+            <% is_nil(@selected_table) -> %>
+              <div class="lt-toolbar">
+                <button
+                  type="button"
+                  class="lt-btn lt-btn-ghost lt-btn-ic lt-hide-s"
+                  phx-click="toggle_sidebar"
+                  phx-target={@myself}
+                  aria-pressed={to_string(@sidebar_open)}
+                  aria-label={if @sidebar_open, do: "Hide the tables", else: "Show the tables"}
+                >
+                  <.icon name="hero-bars-3" class="lt-icon" />
+                </button>
+                <h2 class="lt-tool-title">{@title}</h2>
+                <span class="lt-sp"></span>
+                <.lock_button
+                  lockable={@lockable}
+                  locked={@locked}
+                  can_unlock={@can_unlock}
+                  read_only={@read_only}
+                  target_label={@target_label}
+                  myself={@myself}
+                />
+                <.frame_controls
+                  show_row_count={@show_row_count}
+                  bytea_display={@bytea_display}
+                  editor_font_size={@editor_font_size}
+                  fullscreen={@fullscreen}
+                  myself={@myself}
+                />
               </div>
-              <div class="lt-pending-actions">
-                <button type="button" class="lt-btn lt-btn-primary" phx-click="apply_pending" phx-target={@myself}>Apply changes</button>
-                <button type="button" class="lt-btn" phx-click="discard_pending" phx-target={@myself}>Discard</button>
+              <div class="lt-empty">
+                <b>No table selected</b>
+                <p>Select a table from the list to browse its rows.</p>
               </div>
-              <details class="lt-pending-preview">
-                <summary>SQL preview</summary>
-                <pre>{pending_sql_preview(assigns)}</pre>
-                <div class="lt-pending-list">
-                  <div :for={{change, i} <- Enum.with_index(@pending_changes)} class="lt-pending-item">
-                    <span>{pending_change_label(change)}</span>
-                    <button type="button" class="lt-iconbtn" phx-click="remove_pending" phx-value-index={i} phx-target={@myself} aria-label="Remove pending change"><.icon name="hero-x-mark" class="lt-icon" /></button>
-                  </div>
-                </div>
-              </details>
-            </div>
+            <% @active_view == :structure -> %>
+              <.structure_view
+                selected_schema={@selected_schema}
+                selected_table={@selected_table}
+                is_view?={@is_view?}
+                renaming_table={@renaming_table}
+                sidebar_open={@sidebar_open}
+                write_blocked?={@write_blocked?}
+                table_info={@table_info}
+                columns={@columns}
+                primary_keys={@primary_keys}
+                count={@count}
+                lockable={@lockable}
+                locked={@locked}
+                can_unlock={@can_unlock}
+                read_only={@read_only}
+                target_label={@target_label}
+                show_row_count={@show_row_count}
+                bytea_display={@bytea_display}
+                editor_font_size={@editor_font_size}
+                fullscreen={@fullscreen}
+                myself={@myself}
+              />
+            <% true -> %>
+              <div class="lt-toolbar">
+                <button
+                  type="button"
+                  class="lt-btn lt-btn-ghost lt-btn-ic lt-hide-s"
+                  phx-click="toggle_sidebar"
+                  phx-target={@myself}
+                  aria-pressed={to_string(@sidebar_open)}
+                  aria-label={if @sidebar_open, do: "Hide the tables", else: "Show the tables"}
+                  title={if @sidebar_open, do: "Hide the tables", else: "Show the tables"}
+                >
+                  <.icon name="hero-bars-3" class="lt-icon" />
+                </button>
 
-            <div :if={@active_view == :data} class="lt-toolbar">
-              <form :if={!@allow_raw_filter} phx-change="safe_filters" phx-submit="safe_filters" phx-target={@myself} class="lt-filter-form lt-safe-filter-form">
-                <div :for={{filter, i} <- Enum.with_index(@safe_filters)} class="lt-filter-row">
-                  <select name={"filters[#{i}][column]"} class="lt-input">
-                    <option value="">Filter column…</option>
-                    <option :for={col <- @result_columns} value={col} selected={filter.column == col}>{col}</option>
-                  </select>
-                  <select name={"filters[#{i}][op]"} class="lt-input">
-                    <option value="contains" selected={filter.op == "contains"}>contains</option>
-                    <option value="eq" selected={filter.op == "eq"}>equals</option>
-                    <option value="neq" selected={filter.op == "neq"}>not equals</option>
-                    <option value="gt" selected={filter.op == "gt"}>greater than</option>
-                    <option value="lt" selected={filter.op == "lt"}>less than</option>
-                    <option value="is_null" selected={filter.op == "is_null"}>is null</option>
-                    <option value="is_not_null" selected={filter.op == "is_not_null"}>is not null</option>
-                  </select>
-                  <input type="text" name={"filters[#{i}][value]"} value={filter.value} placeholder="Value" class="lt-input" />
-                  <button type="button" class="lt-iconbtn" phx-click="remove_safe_filter" phx-value-index={i} phx-target={@myself} aria-label="Remove filter" title="Remove filter">
-                    <.icon name="hero-x-mark" class="lt-icon" />
+                <form
+                  :if={@renaming_table}
+                  phx-submit="rename_table"
+                  phx-target={@myself}
+                  class="lt-acts"
+                >
+                  <input
+                    type="text"
+                    name="name"
+                    value={@selected_table}
+                    aria-label="Table name"
+                    autocomplete="off"
+                    class="lt-input lt-mono lt-rename-input"
+                  />
+                  <button type="submit" class="lt-btn">Rename</button>
+                  <button
+                    type="button"
+                    class="lt-btn lt-btn-ghost"
+                    phx-click="cancel_rename_table"
+                    phx-target={@myself}
+                  >
+                    Cancel
+                  </button>
+                </form>
+                <h2 :if={not @renaming_table} class="lt-tool-title lt-mono">{@selected_table}</h2>
+
+                <div class="lt-seg" role="group" aria-label="Rows or structure">
+                  <button
+                    type="button"
+                    aria-pressed="true"
+                    phx-click="set_view"
+                    phx-value-view="data"
+                    phx-target={@myself}
+                  >
+                    Rows
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed="false"
+                    phx-click="set_view"
+                    phx-value-view="structure"
+                    phx-target={@myself}
+                  >
+                    Structure
                   </button>
                 </div>
-                <div class="lt-filter-actions">
-                  <button type="button" class="lt-btn lt-btn-sm" phx-click="add_safe_filter" phx-target={@myself}>Add filter</button>
-                  <button type="button" class="lt-btn lt-btn-sm" phx-click="clear_safe_filters" phx-target={@myself}>Clear</button>
-                </div>
-              </form>
-              <form
-                :if={@allow_raw_filter}
-                phx-change="filter"
-                phx-submit="filter"
-                phx-target={@myself}
-                class="lt-filter-form"
-              >
-                <div class="lt-filter-wrap">
+
+                <span
+                  :for={{f, idx} <- Enum.with_index(@safe_filters)}
+                  :if={is_binary(f.column) and f.column != ""}
+                  class="lt-chip"
+                >
+                  <span>
+                    {f.column} {filter_op_label(f.op)}{if f.op in ["is_null", "is_not_null"], do: "", else: " “#{f.value}”"}
+                  </span>
+                  <button
+                    type="button"
+                    phx-click="remove_safe_filter"
+                    phx-value-index={idx}
+                    phx-target={@myself}
+                    aria-label={"Remove the filter on #{f.column}"}
+                  >
+                    <.icon name="hero-x-mark" class="lt-icon lt-icon-xs" />
+                  </button>
+                </span>
+
+                <details :if={!@allow_raw_filter} class="lt-menu">
+                  <summary class="lt-btn lt-btn-ghost">
+                    <.icon name="hero-funnel" class="lt-icon" /> Filter
+                  </summary>
+                  <div class="lt-menu-panel lt-menu-panel-left lt-filter-pop">
+                    <form phx-submit="add_filter_chip" phx-target={@myself} class="lt-filter-pop-form">
+                      <select name="column" class="lt-input" aria-label="Filter column">
+                        <option :for={col <- @result_columns} value={col}>{col}</option>
+                      </select>
+                      <select name="op" class="lt-input" aria-label="How to compare">
+                        <option value="contains">contains</option>
+                        <option value="eq">equals</option>
+                        <option value="neq">not equals</option>
+                        <option value="gt">greater than</option>
+                        <option value="lt">less than</option>
+                        <option value="is_null">is null</option>
+                        <option value="is_not_null">is not null</option>
+                      </select>
+                      <input
+                        type="text"
+                        name="value"
+                        placeholder="Value"
+                        aria-label="Value"
+                        class="lt-input"
+                      />
+                      <div class="lt-acts">
+                        <button type="submit" class="lt-btn lt-btn-dark">Add filter</button>
+                        <button
+                          :if={@active_filters != []}
+                          type="button"
+                          class="lt-btn lt-btn-ghost"
+                          phx-click="clear_safe_filters"
+                          phx-target={@myself}
+                        >
+                          Clear {length(@active_filters)}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </details>
+
+                <form
+                  :if={@allow_raw_filter}
+                  phx-change="filter"
+                  phx-submit="filter"
+                  phx-target={@myself}
+                  class="lt-raw-filter-form"
+                >
                   <input
                     type="text"
                     name="where_clause"
                     value={@where_clause}
                     phx-debounce="400"
-                    placeholder="Filter rows, e.g. username LIKE '%a%'"
-                    class="lt-input lt-filter"
+                    placeholder="WHERE condition, e.g. status = 'active'"
+                    aria-label="SQL WHERE filter"
+                    class="lt-input lt-mono lt-raw-filter-input"
                   />
-                  <details class="lt-help">
-                    <summary class="lt-help-btn" title="Filter syntax">?</summary>
-                    <div class="lt-help-panel">
-                      <p class="lt-help-note">
-                        Type a condition only — no <code>WHERE</code>. Quote text with single
-                        quotes (<code>'…'</code>), not double quotes. Click an example to apply it.
-                      </p>
-                      <button
-                        :for={ex <- filter_examples()}
-                        type="button"
-                        class="lt-help-example"
-                        phx-click="apply_filter"
-                        phx-value-q={ex}
-                        phx-target={@myself}
-                      >
-                        <code>{ex}</code>
-                      </button>
-                    </div>
-                  </details>
-                </div>
-              </form>
-              <div class="lt-actions">
+                </form>
+
+                <span class="lt-sp"></span>
+
                 <details :if={MapSet.size(@selected) > 0} class="lt-menu">
-                  <summary class="lt-btn">Selected ({MapSet.size(@selected)})</summary>
+                  <summary class="lt-btn">
+                    Selected <span class="lt-ct">{MapSet.size(@selected)}</span>
+                    <.icon name="hero-chevron-down" class="lt-icon lt-icon-xs" />
+                  </summary>
                   <div class="lt-menu-panel">
-                    <button type="button" class="lt-menu-item" phx-click="copy_selected_json" phx-target={@myself}>Copy selected JSON</button>
-                    <button type="button" class="lt-menu-item" phx-click="export_selected" phx-value-format="json" phx-target={@myself}>Export selected JSON</button>
-                    <button type="button" class="lt-menu-item" phx-click="export_selected" phx-value-format="csv" phx-target={@myself}>Export selected CSV</button>
+                    <button type="button" class="lt-menu-item" phx-click="copy_selected_json" phx-target={@myself}>
+                      Copy selected as JSON
+                    </button>
+                    <button type="button" class="lt-menu-item" phx-click="export_selected" phx-value-format="json" phx-target={@myself}>
+                      Export selected as JSON
+                    </button>
+                    <button type="button" class="lt-menu-item" phx-click="export_selected" phx-value-format="csv" phx-target={@myself}>
+                      Export selected as CSV
+                    </button>
+                    <hr :if={@editable} class="lt-menu-hr" />
                     <button
                       :if={@editable}
                       type="button"
                       class="lt-menu-item lt-menu-item-danger"
                       phx-click="delete_selected"
                       phx-target={@myself}
-                      data-confirm={"Delete #{MapSet.size(@selected)} row(s)?"}
                     >
-                      <.icon name="hero-trash" class="lt-icon" /> Delete selected
+                      Delete {MapSet.size(@selected)} {if MapSet.size(@selected) == 1, do: "row", else: "rows"}
                     </button>
                   </div>
                 </details>
-                <details class="lt-menu">
-                  <summary class="lt-btn" title="Columns">Columns</summary>
-                  <div class="lt-menu-panel lt-columns-panel">
-                    <button type="button" class="lt-menu-item" phx-click="show_all_columns" phx-target={@myself}>Show all</button>
-                    <button
-                      :for={col <- @result_columns}
-                      type="button"
-                      class="lt-menu-item"
-                      phx-click="toggle_column"
-                      phx-value-column={col}
-                      phx-target={@myself}
-                    >
-                      <span>{if MapSet.member?(@hidden_columns, col), do: "☐", else: "☑"}</span> {col}
-                    </button>
-                  </div>
-                </details>
+
                 <button
                   :if={@insertable}
                   type="button"
@@ -2371,10 +3043,39 @@ defmodule Lantern.Explorer do
                 >
                   <.icon name="hero-plus" class="lt-icon" /> New row
                 </button>
+
+                <details class="lt-menu">
+                  <summary class="lt-btn lt-btn-ghost lt-btn-ic" title="Columns" aria-label="Columns">
+                    <.icon name="hero-view-columns" class="lt-icon" />
+                  </summary>
+                  <div class="lt-menu-panel lt-columns-panel">
+                    <button type="button" class="lt-menu-item" phx-click="show_all_columns" phx-target={@myself}>
+                      Show all
+                    </button>
+                    <hr class="lt-menu-hr" />
+                    <label :for={col <- @result_columns} class="lt-menu-check">
+                      <input
+                        type="checkbox"
+                        class="lt-ck"
+                        checked={not MapSet.member?(@hidden_columns, col)}
+                        phx-click="toggle_column"
+                        phx-value-column={col}
+                        phx-target={@myself}
+                      />
+                      <span>{col}</span>
+                    </label>
+                  </div>
+                </details>
+
+                <.table_menu
+                  write_blocked?={@write_blocked?}
+                  is_view?={@is_view?}
+                  myself={@myself}
+                />
+
                 <button
-                  :if={@active_view == :data}
                   type="button"
-                  class="lt-btn lt-btn-icon"
+                  class="lt-btn lt-btn-ghost lt-btn-ic"
                   phx-click="refresh"
                   phx-target={@myself}
                   title="Refresh"
@@ -2382,803 +3083,388 @@ defmodule Lantern.Explorer do
                 >
                   <.icon name="hero-arrow-path" class="lt-icon" />
                 </button>
-                <details class="lt-menu">
-                  <summary class="lt-menu-btn" title="Table actions" aria-label="Table actions">
-                    <.icon name="hero-ellipsis-vertical" class="lt-icon" />
-                  </summary>
-                  <div class="lt-menu-panel">
-                    <button
-                      type="button"
-                      class="lt-menu-item"
-                      phx-click="open_table_info"
-                      phx-target={@myself}
-                    >
-                      <.icon name="hero-information-circle" class="lt-icon" /> Table info
-                    </button>
-                    <button type="button" class="lt-menu-item" phx-click="export" phx-value-format="json" phx-target={@myself}>Export visible JSON</button>
-                    <button type="button" class="lt-menu-item" phx-click="export" phx-value-format="csv" phx-target={@myself}>Export visible CSV</button>
-                    <button type="button" class="lt-menu-item" phx-click="copy_context" phx-target={@myself}>Copy schema context</button>
-                    <button
-                      :if={not @read_only}
-                      type="button"
-                      class="lt-menu-item"
-                      phx-click="open_columns"
-                      phx-target={@myself}
-                    >
-                      <.icon name="hero-table-cells" class="lt-icon" /> Edit columns
-                    </button>
-                    <button
-                      :if={not @read_only}
-                      type="button"
-                      class="lt-menu-item"
-                      phx-click="open_rename_table"
-                      phx-target={@myself}
-                    >
-                      <.icon name="hero-pencil-square" class="lt-icon" /> Rename table
-                    </button>
-                    <button
-                      :if={not @read_only}
-                      type="button"
-                      class="lt-menu-item lt-menu-item-danger"
-                      phx-click="drop_table"
-                      phx-target={@myself}
-                      data-confirm={"Drop table \"#{@selected_table}\"? This permanently deletes the table and all its data."}
-                    >
-                      <.icon name="hero-trash" class="lt-icon" /> Drop table
-                    </button>
-                  </div>
-                </details>
-              </div>
-            </div>
 
-            <div :if={@active_view == :sql} class="lt-sql-workspace">
-              <form phx-submit="run_sql" phx-change="sql_change" phx-target={@myself} class="lt-sql-form">
-                <.editor
-                  id={"#{@dom_id}-sql-editor"}
-                  name="sql"
-                  rows={8}
-                  language={LiveCode.Languages.SQL}
-                  value={@sql_text}
-                  context={sql_editor_context(assigns)}
-                  diagnostics={if @sql_error, do: [%LiveCode.Diagnostic{message: @sql_error, severity: :error}], else: []}
-                  class="lt-sql-editor"
+                <.lock_button
+                  lockable={@lockable}
+                  locked={@locked}
+                  can_unlock={@can_unlock}
+                  read_only={@read_only}
+                  target_label={@target_label}
+                  myself={@myself}
                 />
-                <div class="lt-sql-actions">
-                  <span class="lt-note">
-                    {cond do
-                      @read_only or @sql_mode == :read_only -> "Read-only SQL mode. SELECT and EXPLAIN only."
-                      @sql_mode == :guarded -> "Write-enabled · DROP, TRUNCATE, and unqualified DELETE/UPDATE require confirmation."
-                      true -> "Trusted operator SQL. Runs with the supplied connection role."
-                    end}
-                  </span>
-                  <div class="lt-sql-buttons">
-                    <button id={"#{@dom_id}-run-sql"} type="submit" name="action" value="run" class="lt-btn lt-btn-primary" data-confirm={@sql_mode not in [:guarded] and dangerous_sql?(@sql_text) && "Run potentially destructive SQL?"}>Run query</button>
-                    <button type="submit" name="action" value="explain" class="lt-btn">Explain</button>
-                    <button type="submit" name="action" value="analyze" class="lt-btn">Analyze</button>
-                  </div>
-                </div>
-              </form>
-              <form phx-submit="save_sql_query" phx-target={@myself} class="lt-sql-save-form">
-                <input type="text" name="name" value={@sql_query_name} placeholder="Saved query name" class="lt-input" />
-                <input type="hidden" name="sql" value={@sql_text} />
-                <button type="submit" class="lt-btn">Save query</button>
-              </form>
-              <div class="lt-sql-panels">
-                <section class="lt-sql-panel">
-                  <h4>Saved</h4>
-                  <div :for={{query, i} <- Enum.with_index(@saved_queries)} class="lt-saved-query-row">
-                    <button type="button" class="lt-menu-item" phx-click="load_sql_query" phx-value-index={i} phx-target={@myself}>{query.name}</button>
-                    <button type="button" class="lt-iconbtn" phx-click="delete_sql_query" phx-value-index={i} phx-target={@myself} aria-label={"Delete saved query #{query.name}"}>
-                      <.icon name="hero-x-mark" class="lt-icon" />
-                    </button>
-                  </div>
-                  <p :if={@saved_queries == []} class="lt-info-empty">No saved queries.</p>
-                </section>
-                <section class="lt-sql-panel">
-                  <h4>History</h4>
-                  <button :for={{sql, i} <- Enum.with_index(@sql_history)} type="button" class="lt-menu-item" phx-click="load_sql_history" phx-value-index={i} phx-target={@myself}>{String.slice(sql, 0, 80)}</button>
-                  <p :if={@sql_history == []} class="lt-info-empty">No query history.</p>
-                </section>
+
+                <.frame_controls
+                  show_row_count={@show_row_count}
+                  bytea_display={@bytea_display}
+                  editor_font_size={@editor_font_size}
+                  fullscreen={@fullscreen}
+                  myself={@myself}
+                />
               </div>
-              <div :if={@sql_columns != []} class="lt-sql-result-actions">
-                <button type="button" class="lt-btn lt-btn-sm" phx-click="copy_sql_json" phx-target={@myself}>Copy JSON</button>
-                <button type="button" class="lt-btn lt-btn-sm" phx-click="export_sql" phx-value-format="json" phx-target={@myself}>Export JSON</button>
-                <button type="button" class="lt-btn lt-btn-sm" phx-click="export_sql" phx-value-format="csv" phx-target={@myself}>Export CSV</button>
+
+              <div :if={@insertable and not @editable} class="lt-note-bar">
+                This table has no primary key — you can add rows, but existing rows cannot be edited or deleted.
               </div>
-              <% sql_chart_points = chart_points(@sql_columns, @sql_rows) %>
+
+              <% column_chart_points =
+                if @chart_column,
+                  do:
+                    chart_points_from_column(
+                      @chart_column,
+                      @chart_label_column,
+                      @result_columns,
+                      @rows,
+                      @primary_keys
+                    ),
+                  else: [] %>
               <.chart_render
-                :if={sql_chart_points != []}
-                points={sql_chart_points}
+                :if={column_chart_points != []}
+                points={column_chart_points}
                 kind={@chart_kind}
-                title="Quick chart"
+                title={"Rows shown, by #{@chart_column}"}
+                label_options={Enum.reject(@result_columns, &(&1 == @chart_column))}
+                label_column={@chart_label_column}
+                on_label="set_chart_label"
                 myself={@myself}
+                on_close="chart_column"
+                close_value={@chart_column}
               />
-              <div :if={@sql_error} class="lt-error">{@sql_error}</div>
-              <div class="lt-grid lt-sql-results">
-                <table class="lt-table">
-                  <thead>
-                    <tr>
-                      <th :for={col <- @sql_columns} class="lt-th">{col}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr :for={row <- @sql_rows} class="lt-row">
-                      <td :for={cell <- row} class="lt-td">{render_cell(cell, nil, @bytea_display)}</td>
-                    </tr>
-                    <tr :if={@sql_columns == [] and @sql_error == nil}>
-                      <td class="lt-empty-row">Run a SQL query to see results.</td>
-                    </tr>
-                    <tr :if={@sql_columns != [] and @sql_rows == []}>
-                      <td colspan={length(@sql_columns)} class="lt-empty-row">No rows returned.</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
 
-            <div :if={@active_view == :data and @insertable and not @editable} class="lt-note">
-              This table has no primary key — you can add rows, but existing rows can't be edited or deleted.
-            </div>
-
-            <div
-              :if={@active_view == :data}
-              id={"#{@dom_id}-grid"}
-              class="lt-grid"
-            >
-              <table class="lt-table">
-                <thead>
-                  <tr>
-                    <th :if={@editable} class="lt-check">
-                      <input
-                        type="checkbox"
-                        phx-click="toggle_all"
-                        phx-target={@myself}
-                        checked={MapSet.size(@selected) == length(@rows) and @rows != []}
-                        aria-label="Select all rows"
-                      />
-                    </th>
-                    <th
-                      :for={col <- @visible_result_columns}
-                      data-col={col}
-                      class={["lt-th", numeric_col?(@col_meta[col]) && "lt-th-num"]}
-                    >
-                      <span
-                        class="lt-sort"
-                        phx-click="sort_column"
-                        phx-value-column={col}
-                        phx-target={@myself}
-                      >
-                        {col}
-                        <.icon
-                          :if={@sort_by == col}
-                          name={
-                            if @sort_dir == :asc, do: "hero-chevron-up", else: "hero-chevron-down"
-                          }
-                          class="lt-icon lt-icon-sm"
-                        />
-                      </span>
-                      <span :if={@col_meta[col] && @col_meta[col].type} class="lt-th-type">{@col_meta[col].type}</span>
-                      <button
-                        :if={numeric_col?(@col_meta[col])}
-                        type="button"
-                        class={["lt-iconbtn lt-th-chart", @chart_column == col && "lt-iconbtn-on"]}
-                        phx-click="chart_column"
-                        phx-value-column={col}
-                        phx-target={@myself}
-                        title={if @chart_column == col, do: "Hide chart", else: "Chart this column"}
-                        aria-label={if @chart_column == col, do: "Hide chart for #{col}", else: "Chart #{col}"}
-                        aria-pressed={to_string(@chart_column == col)}
-                      >
-                        <.icon name="hero-chart-bar" class="lt-icon lt-icon-sm" />
-                      </button>
-                      <span class="lt-resize" data-col={col} />
-                    </th>
-                    <th :if={@has_row_actions} class="lt-th-actions"></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr :if={@inserting} class="lt-row lt-row-insert">
-                    <td :if={@editable} class="lt-check"></td>
-                    <td :for={col <- @visible_result_columns} class="lt-td-edit">
-                      <.field_input
-                        form={"#{@dom_id}-insert"}
-                        name={col}
-                        col={@col_meta[col]}
-                        fk={@fk_options[col]}
-                        value={nil}
-                      />
-                    </td>
-                    <td :if={@editable or @insertable} class="lt-td-edit">
-                      <form
-                        id={"#{@dom_id}-insert"}
-                        phx-submit="save_insert"
-                        phx-target={@myself}
-                        class="lt-rowform"
-                      >
-                        <button type="submit" class="lt-iconbtn lt-iconbtn-save" title="Save" aria-label="Save row">
-                          <.icon name="hero-check" class="lt-icon" />
-                        </button>
-                        <button
-                          type="button"
-                          phx-click="cancel_insert"
-                          phx-target={@myself}
-                          class="lt-iconbtn"
-                          title="Cancel"
-                          aria-label="Cancel insert"
-                        >
-                          <.icon name="hero-x-mark" class="lt-icon" />
-                        </button>
-                      </form>
-                    </td>
-                  </tr>
-
-                  <tr :for={{row, index} <- Enum.with_index(@rows)} class="lt-row">
-                    <td :if={@editable} class="lt-check">
-                      <input
-                        type="checkbox"
-                        phx-click="toggle_row"
-                        phx-value-index={index}
-                        phx-target={@myself}
-                        checked={MapSet.member?(@selected, index)}
-                        aria-label={"Select row #{index + 1}"}
-                      />
-                    </td>
-
-                    <%= if @editing == index do %>
-                      <td :for={{col, cell} <- visible_cells(row, @result_columns, @hidden_columns)} class="lt-td-edit">
-                        <.field_input
-                          :if={col not in @primary_keys}
-                          form={"#{@dom_id}-edit-#{index}"}
-                          name={col}
-                          col={@col_meta[col]}
-                          fk={@fk_options[col]}
-                          value={cell}
-                        />
-                        <span :if={col in @primary_keys} class="lt-pk">{render_cell(cell, @col_meta[col], @bytea_display)}</span>
-                      </td>
-                      <td class="lt-td-edit">
-                        <form
-                          id={"#{@dom_id}-edit-#{index}"}
-                          phx-submit="save_row"
-                          phx-target={@myself}
-                          class="lt-rowform"
-                        >
-                          <input type="hidden" name="_index" value={index} />
-                          <button type="submit" class="lt-iconbtn lt-iconbtn-save" title="Save" aria-label="Save row">
-                            <.icon name="hero-check" class="lt-icon" />
-                          </button>
-                          <button
-                            type="button"
-                            phx-click="cancel_edit"
+              <div class={["lt-split", @open_row != nil and Enum.at(@rows, @open_row) != nil && "lt-split-open"]}>
+                <div id={"#{@dom_id}-grid"} class="lt-grid">
+                  <table class="lt-table" aria-label={"#{@selected_table} rows"}>
+                    <thead>
+                      <tr>
+                        <th class="lt-check">
+                          <input
+                            type="checkbox"
+                            class="lt-ck"
+                            phx-click="toggle_all"
                             phx-target={@myself}
-                            class="lt-iconbtn"
-                            title="Cancel"
-                            aria-label="Cancel edit"
-                          >
-                            <.icon name="hero-x-mark" class="lt-icon" />
-                          </button>
-                        </form>
-                      </td>
-                    <% else %>
-                      <td
-                        :for={{col, cell} <- visible_cells(row, @result_columns, @hidden_columns)}
-                        data-col={col}
-                        data-fk={fk_clickable?(@col_meta[col], cell) && "1"}
-                        data-fk-value={fk_clickable?(@col_meta[col], cell) && Coercion.edit_value(cell, @col_meta[col] && @col_meta[col].type)}
-                        class={["lt-td", cell_type_class(cell, @col_meta[col])]}
-                      >
-                        <button
-                          :if={fk_clickable?(@col_meta[col], cell)}
-                          type="button"
-                          class="lt-fk-link"
-                          phx-click="open_fk"
-                          phx-value-column={col}
-                          phx-value-value={Coercion.edit_value(cell, @col_meta[col] && @col_meta[col].type)}
-                          phx-target={@myself}
-                          title="Open referenced row"
+                            checked={MapSet.size(@selected) == length(@rows) and @rows != []}
+                            aria-label="Select every row shown"
+                          />
+                        </th>
+                        <th
+                          :for={col <- @visible_result_columns}
+                          data-col={col}
+                          aria-sort={@sort_by == col && if(@sort_dir == :asc, do: "ascending", else: "descending")}
+                          class={["lt-th", numeric_col?(@col_meta[col]) && "lt-th-num"]}
                         >
-                          {render_cell(cell, @col_meta[col], @bytea_display)}
-                        </button>
-                        <span :if={!fk_clickable?(@col_meta[col], cell)}>
-                          {render_cell(cell, @col_meta[col], @bytea_display)}
-                        </span>
-                      </td>
-                      <td :if={@has_row_actions} class="lt-td-actions">
-                        <button
-                          type="button"
-                          phx-click="open_row"
-                          phx-value-index={index}
-                          phx-target={@myself}
-                          class="lt-iconbtn lt-row-expand"
-                          aria-label={"View row #{index + 1} detail"}
-                          title="View row detail"
-                        >
-                          <.icon name="hero-chevron-right" class="lt-icon" />
-                        </button>
-                        <button
-                          :if={@editable}
-                          type="button"
-                          phx-click="edit_row"
-                          phx-value-index={index}
-                          phx-target={@myself}
-                          class="lt-iconbtn"
-                          aria-label={"Edit row #{index + 1}"}
-                          title="Edit"
-                        >
-                          <.icon name="hero-pencil-square" class="lt-icon" />
-                        </button>
-                      </td>
-                    <% end %>
-                  </tr>
-
-                  <tr :if={@rows == [] and not @inserting}>
-                    <td colspan={length(@result_columns) + 2} class="lt-empty-row">No rows.</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            <% column_chart_points =
-              if @active_view == :data and @chart_column,
-                do:
-                  chart_points_from_column(
-                    @chart_column,
-                    @chart_label_column,
-                    @result_columns,
-                    @rows,
-                    @primary_keys
-                  ),
-                else: [] %>
-            <.chart_render
-              :if={column_chart_points != []}
-              points={column_chart_points}
-              kind={@chart_kind}
-              title={"#{@chart_column}"}
-              label_options={Enum.reject(@result_columns, &(&1 == @chart_column))}
-              label_column={@chart_label_column}
-              on_label="set_chart_label"
-              myself={@myself}
-              on_close="chart_column"
-              close_value={@chart_column}
-            />
-
-            <div :if={@active_view == :data} class="lt-footer">
-              <span>{row_count_label(@count, @count_kind)}</span>
-              <div class="lt-pager">
-                <button
-                  type="button"
-                  class="lt-btn"
-                  phx-click="page"
-                  phx-value-dir="prev"
-                  phx-target={@myself}
-                  disabled={@page == 0}
-                >
-                  Prev
-                </button>
-                <span>{page_label(@page, @pages, @count_kind)}</span>
-                <button
-                  type="button"
-                  class="lt-btn"
-                  phx-click="page"
-                  phx-value-dir="next"
-                  phx-target={@myself}
-                  disabled={next_disabled?(@page, @pages, @count_kind, @rows)}
-                >
-                  Next
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <.portal :if={@dialog} id={"#{@dom_id}-dialog-portal"} target="body">
-        <div
-          class={["lantern lt-dialog-portal", @class]}
-          data-theme={@theme}
-          style={root_style(@editor_font_size, @style)}
-        >
-          <div class="lt-modal">
-            <button
-              type="button"
-              class="lt-modal-backdrop"
-              phx-click="close_dialog"
-              phx-target={@myself}
-              aria-label="Close dialog"
-            />
-            <div class={"lt-modal-card #{if @dialog in [:table_info, :columns], do: "lt-modal-card-wide"}"} role="dialog" aria-modal="true" aria-labelledby={"#{@dom_id}-dialog-title"}>
-              <div class="lt-modal-head">
-                <h3 id={"#{@dom_id}-dialog-title"} class="lt-modal-title">{dialog_title(@dialog)}</h3>
-                <button
-                  type="button"
-                  class="lt-iconbtn"
-                  phx-click="close_dialog"
-                  phx-target={@myself}
-                  aria-label="Close"
-                >
-                  <.icon name="hero-x-mark" class="lt-icon" />
-                </button>
-              </div>
-
-              <div :if={@error} class="lt-error">{@error}</div>
-
-              <div class="lt-modal-body">
-                <%= case @dialog do %>
-                  <% :create_table -> %>
-                    <form
-                      phx-change="sync_new_table"
-                      phx-submit="create_table"
-                      phx-target={@myself}
-                      class="lt-form"
-                    >
-                      <label class="lt-form-label">
-                        Table name
-                        <input
-                          type="text"
-                          name="table"
-                          value={@new_table_name}
-                          placeholder="my_table"
-                          autocomplete="off"
-                          class="lt-input"
-                        />
-                      </label>
-
-                      <div class="lt-form-section">
-                        <div class="lt-form-section-head">
-                          <span>Columns</span>
-                          <button
-                            type="button"
-                            class="lt-btn lt-btn-sm"
-                            phx-click="add_column_row"
+                          <div class="lt-th-top">
+                            <span
+                              class="lt-sort"
+                              phx-click="sort_column"
+                              phx-value-column={col}
+                              phx-target={@myself}
+                            >
+                              <span :if={col in @primary_keys} class="lt-pk-icon" title="Primary key">
+                                <.icon name="hero-key" class="lt-icon lt-icon-xs" />
+                              </span>
+                              <span>{col}</span>
+                              <span :if={@sort_by == col} class="lt-sort-dir">
+                                {if @sort_dir == :asc, do: "↑", else: "↓"}
+                              </span>
+                            </span>
+                            <button
+                              :if={numeric_col?(@col_meta[col])}
+                              type="button"
+                              class={["lt-th-chart", @chart_column == col && "lt-th-chart-on"]}
+                              phx-click="chart_column"
+                              phx-value-column={col}
+                              phx-target={@myself}
+                              title={if @chart_column == col, do: "Hide chart", else: "Quick chart of #{col}"}
+                              aria-label={if @chart_column == col, do: "Hide chart for #{col}", else: "Quick chart of #{col}"}
+                              aria-pressed={to_string(@chart_column == col)}
+                            >
+                              <.icon name="hero-chart-bar" class="lt-icon lt-icon-xs" />
+                            </button>
+                          </div>
+                          <small :if={@col_meta[col]} class="lt-th-type">
+                            {@col_meta[col].type}{if @col_meta[col].fk, do: " → #{@col_meta[col].fk.table}", else: ""}
+                          </small>
+                          <span class="lt-resize" data-col={col} title="Drag to resize" />
+                        </th>
+                        <th class="lt-th-actions">
+                          <span class="lt-sr-only">Row actions</span>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr :if={@inserting} class="lt-row lt-row-insert">
+                        <td class="lt-check"></td>
+                        <td :for={col <- @visible_result_columns} class="lt-td-edit">
+                          <.field_input
+                            form={"#{@dom_id}-insert"}
+                            name={col}
+                            col={@col_meta[col]}
+                            fk={@fk_options[col]}
+                            value={nil}
+                          />
+                        </td>
+                        <td class="lt-td-actions lt-td-insert-actions">
+                          <form
+                            id={"#{@dom_id}-insert"}
+                            phx-submit="save_insert"
                             phx-target={@myself}
+                            class="lt-rowform"
                           >
-                            <.icon name="hero-plus" class="lt-icon" /> Add
-                          </button>
-                        </div>
-
-                        <div class="lt-colgrid">
-                          <div :for={{c, i} <- Enum.with_index(@new_columns)} class="lt-colgrid-row">
-                            <input
-                              type="text"
-                              name={"col[#{i}][name]"}
-                              value={c.name}
-                              placeholder="column_name"
-                              autocomplete="off"
-                              class="lt-input"
-                            />
-                            <select name={"col[#{i}][type]"} class="lt-input" aria-label="Column type">
-                              <option :for={t <- type_options()} value={t} selected={base_type(c.type) == t}>
-                                {t}
-                              </option>
-                            </select>
-                            <input
-                              type="number"
-                              min="1"
-                              name={"col[#{i}][length]"}
-                              value={Map.get(c, :length, "")}
-                              placeholder="len/precision"
-                              aria-label="Length or precision"
-                              class="lt-input"
-                            />
-                            <input
-                              type="number"
-                              min="0"
-                              name={"col[#{i}][scale]"}
-                              value={Map.get(c, :scale, "")}
-                              placeholder="scale"
-                              aria-label="Scale"
-                              class="lt-input"
-                            />
-                            <label class="lt-check-label" title="Allow NULL">
-                              <input type="hidden" name={"col[#{i}][nullable]"} value="false" />
-                              <input
-                                type="checkbox"
-                                name={"col[#{i}][nullable]"}
-                                value="true"
-                                checked={c.nullable}
-                              /> Null
-                            </label>
-                            <label class="lt-check-label" title="Primary key">
-                              <input type="hidden" name={"col[#{i}][primary_key]"} value="false" />
-                              <input
-                                type="checkbox"
-                                name={"col[#{i}][primary_key]"}
-                                value="true"
-                                checked={c.primary_key}
-                              /> PK
-                            </label>
+                            <button
+                              type="submit"
+                              class="lt-btn lt-btn-ghost lt-btn-ic lt-iconbtn-save"
+                              title="Save row"
+                              aria-label="Save row"
+                            >
+                              <.icon name="hero-check" class="lt-icon" />
+                            </button>
                             <button
                               type="button"
-                              class="lt-iconbtn"
-                              phx-click="remove_column_row"
-                              phx-value-index={i}
+                              phx-click="cancel_insert"
                               phx-target={@myself}
-                              title="Remove column"
-                              aria-label="Remove column"
+                              class="lt-btn lt-btn-ghost lt-btn-ic"
+                              title="Cancel new row"
+                              aria-label="Cancel new row"
                             >
                               <.icon name="hero-x-mark" class="lt-icon" />
                             </button>
-                          </div>
-                        </div>
-                      </div>
+                          </form>
+                        </td>
+                      </tr>
 
-                      <div class="lt-modal-foot">
-                        <button
-                          type="button"
-                          class="lt-btn"
-                          phx-click="close_dialog"
-                          phx-target={@myself}
-                        >
-                          Cancel
-                        </button>
-                        <button type="submit" class="lt-btn lt-btn-primary">Create table</button>
-                      </div>
-                    </form>
-                  <% :table_info -> %>
-                    <div :if={@table_info} class="lt-info">
-                      <div class="lt-info-grid">
-                        <div class="lt-info-card">
-                          <span class="lt-info-label">Table</span>
-                          <strong>{@table_info.schema}.{@table_info.name}</strong>
-                        </div>
-                        <div class="lt-info-card">
-                          <span class="lt-info-label">Rows</span>
-                          <strong>{@count}</strong>
-                          <small>estimate: {@table_info.estimated_rows}</small>
-                        </div>
-                        <div class="lt-info-card">
-                          <span class="lt-info-label">Total size</span>
-                          <strong>{@table_info.stats && @table_info.stats.total_size}</strong>
-                          <small>
-                            table {@table_info.stats && @table_info.stats.table_size} · indexes {@table_info.stats && @table_info.stats.index_size}
-                          </small>
-                        </div>
-                        <div class="lt-info-card">
-                          <span class="lt-info-label">RLS</span>
-                          <strong>{if @table_info.row_level_security?, do: "Enabled", else: "Disabled"}</strong>
-                        </div>
-                      </div>
-
-                      <section class="lt-info-section">
-                        <h4>Columns</h4>
-                        <div class="lt-info-list">
-                          <div :for={c <- @table_info.columns} class="lt-info-row">
-                            <code>{c.name}</code>
-                            <span>{c.type}</span>
-                            <span :if={c.name in @table_info.primary_keys} class="lt-pill">PK</span>
-                            <span :if={!c.nullable} class="lt-pill">NOT NULL</span>
-                            <span :if={c.fk} class="lt-pill">FK → {c.fk.schema}.{c.fk.table}.{c.fk.column}</span>
-                          </div>
-                        </div>
-                      </section>
-
-                      <section class="lt-info-section">
-                        <h4>Constraints</h4>
-                        <div class="lt-info-list">
-                          <div :for={con <- @table_info.constraints} class="lt-info-row lt-info-row-stack">
-                            <div class="lt-info-row-head">
-                              <code>{con.name}</code>
-                              <button
-                                :if={not @read_only}
-                                type="button"
-                                class="lt-btn lt-btn-sm lt-btn-danger"
-                                phx-click="drop_constraint"
-                                phx-value-constraint={con.name}
-                                phx-target={@myself}
-                                data-confirm={"Drop constraint #{con.name}?"}
-                              >
-                                Drop
-                              </button>
-                            </div>
-                            <span class="lt-pill">{con.type}</span>
-                            <span>{con.definition}</span>
-                          </div>
-                          <p :if={@table_info.constraints == []} class="lt-info-empty">No constraints.</p>
-                        </div>
-                      </section>
-
-                      <section class="lt-info-section">
-                        <h4>Indexes</h4>
-                        <div class="lt-info-list">
-                          <div :for={idx <- @table_info.indexes} class="lt-info-row lt-info-row-stack">
-                            <div class="lt-info-row-head">
-                              <code>{idx.name}</code>
-                              <button
-                                :if={not @read_only}
-                                type="button"
-                                class="lt-btn lt-btn-sm lt-btn-danger"
-                                phx-click="drop_index"
-                                phx-value-index={idx.name}
-                                phx-target={@myself}
-                                data-confirm={"Drop index #{idx.name}?"}
-                              >
-                                Drop
-                              </button>
-                            </div>
-                            <span>{idx.definition}</span>
-                          </div>
-                          <p :if={@table_info.indexes == []} class="lt-info-empty">No indexes.</p>
-                        </div>
-                        <form
-                          :if={not @read_only}
-                          phx-submit="create_index"
-                          phx-target={@myself}
-                          class="lt-index-form"
-                        >
-                          <input type="text" name="name" placeholder="index_name" class="lt-input" />
-                          <input type="text" name="columns" placeholder="columns, comma-separated" class="lt-input" />
-                          <button type="submit" class="lt-btn">Create index</button>
-                        </form>
-                      </section>
-                    </div>
-                  <% :columns -> %>
-                    <div class="lt-cols">
-                      <div :for={c <- @columns} class="lt-col-row">
-                        <form phx-submit="rename_column" phx-target={@myself} class="lt-col-rename">
-                          <input type="hidden" name="from" value={c.name} />
+                      <tr
+                        :for={{row, index} <- Enum.with_index(@rows)}
+                        class={[
+                          "lt-row",
+                          pending_deleted_row?(@pending_changes, row, @result_columns, @primary_keys, @col_meta) && "lt-row-deleted"
+                        ]}
+                        aria-selected={to_string(@open_row == index)}
+                      >
+                        <% row_edits = pending_update_for_row(@pending_changes, row, @result_columns, @primary_keys, @col_meta) %>
+                        <td class="lt-check">
                           <input
-                            type="text"
-                            name="name"
-                            value={c.name}
-                            autocomplete="off"
-                            aria-label={"Rename column #{c.name}"}
-                            class="lt-input"
+                            type="checkbox"
+                            class="lt-ck"
+                            phx-click="toggle_row"
+                            phx-value-index={index}
+                            phx-target={@myself}
+                            checked={MapSet.member?(@selected, index)}
+                            aria-label={"Select row #{index + 1}"}
                           />
-                          <button
-                            type="submit"
-                            class="lt-iconbtn lt-iconbtn-save"
-                            title="Rename column"
-                            aria-label={"Rename #{c.name}"}
-                          >
-                            <.icon name="hero-check" class="lt-icon" />
-                          </button>
-                        </form>
-                        <form phx-submit="alter_column" phx-target={@myself} class="lt-col-alter">
-                          <input type="hidden" name="column" value={c.name} />
-                          <select name="type" class="lt-input" aria-label={"Type for #{c.name}"}>
-                            <option :for={t <- type_options()} value={t} selected={base_type(c.type) == t}>{t}</option>
-                          </select>
-                          <input type="number" min="1" name="length" placeholder="len/precision" class="lt-input" aria-label={"Length or precision for #{c.name}"} />
-                          <input type="number" min="0" name="scale" placeholder="scale" class="lt-input" aria-label={"Scale for #{c.name}"} />
-                          <label class="lt-check-label" title="Allow NULL">
-                            <input type="hidden" name="nullable" value="false" />
-                            <input type="checkbox" name="nullable" value="true" checked={c.nullable} /> Null
-                          </label>
-                          <button type="submit" class="lt-btn lt-btn-sm">Apply</button>
-                        </form>
-                        <button
-                          type="button"
-                          class="lt-iconbtn"
-                          phx-click="drop_column"
-                          phx-value-column={c.name}
-                          phx-target={@myself}
-                          data-confirm={"Drop column \"#{c.name}\"? This permanently deletes its data."}
-                          title="Drop column"
-                          aria-label={"Drop #{c.name}"}
-                        >
-                          <.icon name="hero-trash" class="lt-icon" />
-                        </button>
-                      </div>
+                        </td>
 
-                      <form phx-submit="add_column" phx-target={@myself} class="lt-col-add">
-                        <input
-                          type="text"
-                          name="name"
-                          placeholder="new_column"
-                          autocomplete="off"
-                          aria-label="New column name"
-                          class="lt-input"
-                        />
-                        <select name="type" class="lt-input" aria-label="New column type">
-                          <option :for={t <- type_options()} value={t} selected={t == "text"}>{t}</option>
-                        </select>
-                        <input type="number" min="1" name="length" placeholder="len/precision" class="lt-input" aria-label="New column length or precision" />
-                        <input type="number" min="0" name="scale" placeholder="scale" class="lt-input" aria-label="New column scale" />
-                        <label class="lt-check-label" title="Allow NULL">
-                          <input type="hidden" name="nullable" value="false" />
-                          <input type="checkbox" name="nullable" value="true" checked /> Null
-                        </label>
-                        <button type="submit" class="lt-btn">
-                          <.icon name="hero-plus" class="lt-icon" /> Add
-                        </button>
-                      </form>
-                    </div>
-                  <% :rename_table -> %>
-                    <form phx-submit="rename_table" phx-target={@myself} class="lt-form">
-                      <label class="lt-form-label">
-                        New name for "{@selected_table}"
-                        <input
-                          type="text"
-                          name="name"
-                          value={@selected_table}
-                          autocomplete="off"
-                          class="lt-input"
-                        />
-                      </label>
-                      <div class="lt-modal-foot">
-                        <button
-                          type="button"
-                          class="lt-btn"
-                          phx-click="close_dialog"
+                        <td
+                          :for={{col, cell} <- visible_cells(row, @result_columns, @hidden_columns)}
+                          data-col={col}
+                          data-fk={fk_clickable?(@col_meta[col], cell) && "1"}
+                          data-fk-value={fk_clickable?(@col_meta[col], cell) && Coercion.edit_value(cell, @col_meta[col] && @col_meta[col].type)}
+                          phx-click="open_row"
+                          phx-value-index={index}
                           phx-target={@myself}
+                          class={[
+                            "lt-td",
+                            cell_type_class(if(Map.has_key?(row_edits, col), do: row_edits[col], else: cell), @col_meta[col]),
+                            Map.has_key?(row_edits, col) && "lt-cell-edited",
+                            col in @primary_keys && "lt-cell-pk"
+                          ]}
                         >
-                          Cancel
-                        </button>
-                        <button type="submit" class="lt-btn lt-btn-primary">Rename</button>
-                      </div>
-                    </form>
-                  <% _ -> %>
-                <% end %>
+                          <% display_val = if Map.has_key?(row_edits, col), do: row_edits[col], else: cell %>
+                          <button
+                            :if={fk_clickable?(@col_meta[col], display_val) and not Map.has_key?(row_edits, col)}
+                            type="button"
+                            class="lt-fk-link"
+                            phx-click="open_fk"
+                            phx-value-column={col}
+                            phx-value-value={Coercion.edit_value(display_val, @col_meta[col] && @col_meta[col].type)}
+                            phx-target={@myself}
+                            title="Open the row this points to"
+                          >
+                            {render_cell(display_val, @col_meta[col], @bytea_display)}
+                          </button>
+                          <span :if={not (fk_clickable?(@col_meta[col], display_val) and not Map.has_key?(row_edits, col))}>
+                            {render_cell(display_val, @col_meta[col], @bytea_display)}
+                          </span>
+                        </td>
+
+                        <td class="lt-td-actions">
+                          <button
+                            type="button"
+                            phx-click="open_row"
+                            phx-value-index={index}
+                            phx-target={@myself}
+                            class="lt-btn lt-btn-ghost lt-btn-ic"
+                            aria-label={if @editable, do: "Open and edit row #{index + 1}", else: "Open row #{index + 1}"}
+                            title={if @editable, do: "Open and edit", else: "Open row"}
+                          >
+                            <.icon
+                              name={if @editable, do: "hero-pencil", else: "hero-chevron-right"}
+                              class="lt-icon lt-icon-sm"
+                            />
+                          </button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  <div :if={@rows == [] and not @inserting} class="lt-empty">
+                    <b>{if @active_filters != [] or @where_clause != "", do: "No rows match", else: "No rows"}</b>
+                    <p :if={@active_filters != [] or @where_clause != ""}>
+                      {@selected_table} has no rows matching these filters.
+                    </p>
+                    <button
+                      :if={@active_filters != []}
+                      type="button"
+                      class="lt-btn"
+                      phx-click="clear_safe_filters"
+                      phx-target={@myself}
+                    >
+                      Clear the filters
+                    </button>
+                  </div>
+                </div>
+
+                <.row_panel
+                  :if={@open_row != nil and Enum.at(@rows, @open_row) != nil}
+                  dom_id={@dom_id}
+                  table={@selected_table}
+                  row_index={@open_row}
+                  row={Enum.at(@rows, @open_row)}
+                  result_columns={@result_columns}
+                  primary_keys={@primary_keys}
+                  col_meta={@col_meta}
+                  fk_options={@fk_options}
+                  bytea_display={@bytea_display}
+                  editable={@editable}
+                  pending_edits={pending_update_for_row(@pending_changes, Enum.at(@rows, @open_row), @result_columns, @primary_keys, @col_meta)}
+                  myself={@myself}
+                />
               </div>
-            </div>
+
+              <div :if={@pending_changes != [] and @show_pending_sql} class="lt-pending-list">
+                <div :for={{change, i} <- Enum.with_index(@pending_changes)} class="lt-pending-sql-row">
+                  <code>{pending_change_sql(change, @selected_schema, @selected_table)}</code>
+                  <button
+                    type="button"
+                    class="lt-btn lt-btn-ghost lt-btn-ic"
+                    phx-click="remove_pending"
+                    phx-value-index={i}
+                    phx-target={@myself}
+                    aria-label="Remove this change"
+                  >
+                    <.icon name="hero-x-mark" class="lt-icon" />
+                  </button>
+                </div>
+              </div>
+
+              <div :if={@pending_changes != []} class="lt-pending-bar" role="status">
+                <span>
+                  <b>{length(@pending_changes)} {if length(@pending_changes) == 1, do: "change", else: "changes"}</b>{target_suffix(@target_label, "in")}, not written yet. They are written together or not at all.
+                </span>
+                <span class="lt-sp"></span>
+                <button
+                  type="button"
+                  class="lt-btn lt-btn-ghost"
+                  aria-pressed={to_string(@show_pending_sql)}
+                  phx-click="toggle_pending_sql"
+                  phx-target={@myself}
+                >
+                  Review the SQL
+                </button>
+                <button type="button" class="lt-btn" phx-click="discard_pending" phx-target={@myself}>
+                  Discard
+                </button>
+                <button type="button" class="lt-btn lt-btn-go" phx-click="apply_pending" phx-target={@myself}>
+                  Write {length(@pending_changes)} {if length(@pending_changes) == 1, do: "change", else: "changes"}{target_suffix(@target_label, "to")}
+                </button>
+              </div>
+
+              <div class="lt-footer">
+                <span class="lt-num">
+                  {range_label(@page, @page_size, @rows, @count, @count_kind, @is_view?)}
+                </span>
+                <span :if={@notice} class="lt-hide-s">{@notice}</span>
+                <span class="lt-sp"></span>
+                <div class="lt-pager">
+                  <button
+                    type="button"
+                    class="lt-btn lt-btn-ghost"
+                    phx-click="page"
+                    phx-value-dir="prev"
+                    phx-target={@myself}
+                    disabled={@page == 0}
+                  >
+                    <.icon name="hero-chevron-left" class="lt-icon lt-icon-xs" /> Previous
+                  </button>
+                  <span class="lt-num">{page_label(@page, @pages, @count_kind)}</span>
+                  <button
+                    type="button"
+                    class="lt-btn lt-btn-ghost"
+                    phx-click="page"
+                    phx-value-dir="next"
+                    phx-target={@myself}
+                    disabled={next_disabled?(@page, @pages, @count_kind, @rows)}
+                  >
+                    Next <.icon name="hero-chevron-right" class="lt-icon lt-icon-xs" />
+                  </button>
+                </div>
+              </div>
+          <% end %>
+        </div>
+      </div>
+
+      <.portal :if={@dialog == :unlock} id={"#{@dom_id}-unlock-portal"} target="body">
+        <div class={["lantern lt-dialog-portal", @class]} data-theme={@theme} style={root_style(@editor_font_size, @style)}>
+          <div class="lt-modal" role="alertdialog" aria-modal="true" aria-labelledby={"#{@dom_id}-unlock-title"}>
+            <button type="button" class="lt-modal-backdrop" phx-click="close_dialog" phx-target={@myself} aria-label="Close" />
+            <form phx-submit="unlock" phx-target={@myself} class="lt-modal-card">
+              <h2 id={"#{@dom_id}-unlock-title"} class="lt-modal-title">
+                Edit data{target_suffix(@target_label, "in")}?
+              </h2>
+              <p class="lt-modal-copy">
+                <%= if is_binary(@confirm_unlock_text) and @confirm_unlock_text != "" do %>
+                  {@target_label || @confirm_unlock_text} is protected. Changes here reach production at once.
+                <% else %>
+                  You can change rows, columns and tables{target_suffix(@target_label, "in")}. Row changes are not written until you press Write.
+                <% end %>
+              </p>
+              <label :if={is_binary(@confirm_unlock_text) and @confirm_unlock_text != ""} class="lt-form-label">
+                Type {@confirm_unlock_text} to go on
+                <input type="text" name="confirm" autocomplete="off" class="lt-input" autofocus />
+              </label>
+              <div :if={@unlock_error} class="lt-error">{@unlock_error}</div>
+              <div class="lt-acts">
+                <button type="submit" class="lt-btn lt-btn-go">Unlock editing</button>
+                <button type="button" class="lt-btn lt-btn-ghost" phx-click="close_dialog" phx-target={@myself}>
+                  Cancel
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       </.portal>
 
-      <.portal :if={@open_row != nil} id={"#{@dom_id}-row-portal"} target="body">
-        <div
-          class={["lantern lt-dialog-portal", @class]}
-          data-theme={@theme}
-          style={root_style(@editor_font_size, @style)}
-        >
-          <div
-            class="lt-drawer"
-            phx-window-keydown="close_row"
-            phx-key="Escape"
-            phx-target={@myself}
-          >
-            <button
-              type="button"
-              class="lt-drawer-backdrop"
-              phx-click="close_row"
-              phx-target={@myself}
-              aria-label="Close row detail"
-            />
-            <div
-              class="lt-drawer-panel"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby={"#{@dom_id}-drawer-title"}
-            >
-              <div class="lt-drawer-head">
-                <h3 id={"#{@dom_id}-drawer-title"} class="lt-drawer-title">Row detail</h3>
-                <button
-                  type="button"
-                  class="lt-iconbtn"
-                  phx-click="close_row"
-                  phx-target={@myself}
-                  aria-label="Close"
-                >
-                  <.icon name="hero-x-mark" class="lt-icon" />
+      <.portal :if={@dialog == :drop_table} id={"#{@dom_id}-drop-portal"} target="body">
+        <div class={["lantern lt-dialog-portal", @class]} data-theme={@theme} style={root_style(@editor_font_size, @style)}>
+          <div class="lt-modal" role="alertdialog" aria-modal="true" aria-labelledby={"#{@dom_id}-drop-title"}>
+            <button type="button" class="lt-modal-backdrop" phx-click="close_dialog" phx-target={@myself} aria-label="Close" />
+            <form phx-submit="drop_table" phx-target={@myself} class="lt-modal-card">
+              <h2 id={"#{@dom_id}-drop-title"} class="lt-modal-title">
+                Drop table {@selected_table}?
+              </h2>
+              <p class="lt-modal-copy">
+                The table and all its rows{target_suffix(@target_label, "in")} are deleted for good.
+              </p>
+              <label class="lt-form-label">
+                Type {@selected_table} to confirm
+                <input type="text" name="confirm" autocomplete="off" class="lt-input lt-mono" autofocus />
+              </label>
+              <div :if={@drop_error} class="lt-error">{@drop_error}</div>
+              <div class="lt-acts">
+                <button type="submit" class="lt-btn lt-btn-danger">Drop table</button>
+                <button type="button" class="lt-btn lt-btn-ghost" phx-click="close_dialog" phx-target={@myself}>
+                  Cancel
                 </button>
               </div>
-              <div class="lt-drawer-body">
-                <div
-                  :for={{col, cell} <- Enum.zip(@result_columns, Enum.at(@rows, @open_row) || [])}
-                  class="lt-drawer-field"
-                >
-                  <div class="lt-drawer-field-head">
-                    <span class="lt-drawer-field-name">{col}</span>
-                    <span :if={@col_meta[col] && @col_meta[col].type} class="lt-drawer-field-type">{@col_meta[col].type}</span>
-                  </div>
-                  <button
-                    :if={fk_clickable?(@col_meta[col], cell)}
-                    type="button"
-                    class="lt-drawer-field-value lt-drawer-field-fk"
-                    phx-click="open_fk"
-                    phx-value-column={col}
-                    phx-value-value={Coercion.edit_value(cell, @col_meta[col] && @col_meta[col].type)}
-                    phx-target={@myself}
-                    title="Open referenced row"
-                  >
-                    {render_cell(cell, @col_meta[col], @bytea_display)}
-                  </button>
-                  <div :if={!fk_clickable?(@col_meta[col], cell)} class="lt-drawer-field-value">
-                    {render_cell(cell, @col_meta[col], @bytea_display)}
-                  </div>
-                </div>
-              </div>
-            </div>
+            </form>
           </div>
         </div>
       </.portal>
@@ -3186,18 +3472,22 @@ defmodule Lantern.Explorer do
       <.portal :if={@sql_pending} id={"#{@dom_id}-confirm-portal"} target="body">
         <div class={["lantern lt-dialog-portal", @class]} data-theme={@theme} style={root_style(@editor_font_size, @style)}>
           <div class="lt-modal" role="alertdialog" aria-modal="true" aria-labelledby={"#{@dom_id}-confirm-title"} aria-describedby={"#{@dom_id}-confirm-desc"}>
-            <div class="lt-modal-backdrop" />
+            <button type="button" class="lt-modal-backdrop" phx-click="cancel_sql" phx-target={@myself} aria-label="Close" />
             <div class="lt-modal-card">
-              <div class="lt-modal-head">
-                <h3 id={"#{@dom_id}-confirm-title"} class="lt-modal-title">Confirm destructive SQL</h3>
-              </div>
-              <div class="lt-modal-body">
-                <p id={"#{@dom_id}-confirm-desc"} class="lt-note">This statement permanently modifies or removes data and cannot be undone. Review it carefully before running.</p>
-                <pre class="lt-code-preview">{@sql_pending}</pre>
-              </div>
-              <div class="lt-modal-foot">
-                <button type="button" class="lt-btn" phx-click="cancel_sql" phx-target={@myself}>Cancel</button>
-                <button type="button" class="lt-btn lt-btn-danger" phx-click="confirm_sql" phx-target={@myself}>Run anyway</button>
+              <h2 id={"#{@dom_id}-confirm-title"} class="lt-modal-title">
+                Run this{target_suffix(@target_label, "on")}?
+              </h2>
+              <p id={"#{@dom_id}-confirm-desc"} class="lt-modal-copy">
+                It removes or changes data for good and cannot be undone.
+              </p>
+              <pre class="lt-code-preview">{@sql_pending}</pre>
+              <div class="lt-acts">
+                <button type="button" class="lt-btn lt-btn-danger" phx-click="confirm_sql" phx-target={@myself}>
+                  Run anyway
+                </button>
+                <button type="button" class="lt-btn lt-btn-ghost" phx-click="cancel_sql" phx-target={@myself}>
+                  Cancel
+                </button>
               </div>
             </div>
           </div>
@@ -3207,16 +3497,925 @@ defmodule Lantern.Explorer do
     """
   end
 
-  defp filter_examples do
-    [
-      "status = 'active'",
-      "age >= 18",
-      "name LIKE '%smith%'",
-      "role IN ('admin', 'editor')",
-      "deleted_at IS NULL",
-      "active = true AND age > 21"
-    ]
+  defp lock_button(assigns) do
+    ~H"""
+    <%= if @lockable and not @read_only do %>
+      <%= if @locked do %>
+        <button
+          type="button"
+          class="lt-btn lt-lock"
+          phx-click="ask_unlock"
+          phx-target={@myself}
+          disabled={not @can_unlock}
+          title={if @can_unlock, do: "Unlock editing", else: "Only managers can unlock editing"}
+        >
+          <.icon name="hero-lock-closed" class="lt-icon" />
+          <span class="lt-hide-s">Read only</span>
+        </button>
+      <% else %>
+        <button
+          type="button"
+          class="lt-btn lt-lock lt-lock-open"
+          phx-click="lock"
+          phx-target={@myself}
+          title="Lock editing"
+        >
+          <.icon name="hero-lock-open" class="lt-icon" />
+          <span class="lt-hide-s">Editing{if @target_label, do: " #{@target_label}", else: ""}</span>
+        </button>
+      <% end %>
+    <% end %>
+    """
   end
+
+  defp frame_controls(assigns) do
+    ~H"""
+    <details class="lt-menu lt-settings-menu">
+      <summary class="lt-btn lt-btn-ghost lt-btn-ic" title="Display settings" aria-label="Display settings">
+        <.icon name="hero-cog-6-tooth" class="lt-icon" />
+      </summary>
+      <form phx-change="settings" phx-target={@myself} class="lt-menu-panel lt-settings-panel">
+        <div class="lt-cap">Display settings</div>
+        <label class="lt-menu-check">
+          <input type="hidden" name="show_row_count" value="false" />
+          <input type="checkbox" class="lt-ck" name="show_row_count" value="true" checked={@show_row_count} />
+          <span>Exact row count</span>
+        </label>
+        <label class="lt-settings-field">
+          <span>Bytea display</span>
+          <select name="bytea_display" class="lt-input">
+            <option value="hex" selected={@bytea_display == :hex}>Hex</option>
+            <option value="utf8" selected={@bytea_display == :utf8}>UTF-8</option>
+          </select>
+        </label>
+        <label class="lt-settings-field">
+          <span>Editor font size</span>
+          <select name="editor_font_size" class="lt-input">
+            <option value="12px" selected={@editor_font_size == "12px"}>12px</option>
+            <option value="14px" selected={@editor_font_size == "14px"}>14px</option>
+            <option value="16px" selected={@editor_font_size == "16px"}>16px</option>
+          </select>
+        </label>
+      </form>
+    </details>
+    <button
+      type="button"
+      class={["lt-btn lt-btn-ghost lt-btn-ic", @fullscreen && "lt-btn-on"]}
+      phx-click="toggle_fullscreen"
+      phx-target={@myself}
+      aria-pressed={to_string(@fullscreen)}
+      title={if @fullscreen, do: "Leave full screen (Esc)", else: "Full screen"}
+      aria-label={if @fullscreen, do: "Leave full screen", else: "Full screen"}
+    >
+      <.icon
+        name={if @fullscreen, do: "hero-arrows-pointing-in", else: "hero-arrows-pointing-out"}
+        class="lt-icon"
+      />
+    </button>
+    """
+  end
+
+  defp table_menu(assigns) do
+    ~H"""
+    <details class="lt-menu">
+      <summary class="lt-btn lt-btn-ghost lt-btn-ic" title="Table actions" aria-label="Table actions">
+        <.icon name="hero-ellipsis-vertical" class="lt-icon" />
+      </summary>
+      <div class="lt-menu-panel">
+        <button type="button" class="lt-menu-item" phx-click="export" phx-value-format="json" phx-target={@myself}>
+          Export visible rows as JSON
+        </button>
+        <button type="button" class="lt-menu-item" phx-click="export" phx-value-format="csv" phx-target={@myself}>
+          Export visible rows as CSV
+        </button>
+        <button type="button" class="lt-menu-item" phx-click="copy_context" phx-target={@myself}>
+          Copy schema context
+        </button>
+        <hr :if={not @write_blocked? and not @is_view?} class="lt-menu-hr" />
+        <button
+          :if={not @write_blocked? and not @is_view?}
+          type="button"
+          class="lt-menu-item"
+          phx-click="start_rename_table"
+          phx-target={@myself}
+        >
+          Rename table…
+        </button>
+        <button
+          :if={not @write_blocked? and not @is_view?}
+          type="button"
+          class="lt-menu-item lt-menu-item-danger"
+          phx-click="open_drop_table"
+          phx-target={@myself}
+        >
+          Drop table…
+        </button>
+      </div>
+    </details>
+    """
+  end
+
+  defp row_panel(assigns) do
+    assigns =
+      assign(assigns,
+        pk_label: row_pk_display(assigns.row, assigns.result_columns, assigns.primary_keys, assigns.col_meta),
+        form_id: "#{assigns.dom_id}-row-panel-#{assigns.row_index}"
+      )
+
+    ~H"""
+    <aside class="lt-row-panel" aria-label={"Row #{@pk_label}"}>
+      <header class="lt-row-panel-head">
+        <span class="lt-row-panel-title lt-mono">{@table} {@pk_label}</span>
+        <button
+          type="button"
+          class="lt-btn lt-btn-ghost lt-btn-ic"
+          phx-click="copy_row_json"
+          phx-value-index={@row_index}
+          phx-target={@myself}
+          title="Copy the row as JSON"
+          aria-label="Copy the row as JSON"
+        >
+          <.icon name="hero-clipboard" class="lt-icon" />
+        </button>
+        <button
+          type="button"
+          class="lt-btn lt-btn-ghost lt-btn-ic"
+          phx-click="close_row"
+          phx-target={@myself}
+          title="Close the row"
+          aria-label="Close the row"
+        >
+          <.icon name="hero-x-mark" class="lt-icon" />
+        </button>
+      </header>
+
+      <form :if={@editable} id={@form_id} phx-submit="save_row" phx-target={@myself} class="lt-row-panel-form">
+        <input type="hidden" name="_index" value={@row_index} />
+        <dl class="lt-row-dl">
+          <%= for {col, cell} <- Enum.zip(@result_columns, @row) do %>
+            <% staged? = Map.has_key?(@pending_edits, col) %>
+            <% val = if staged?, do: @pending_edits[col], else: cell %>
+            <% meta = @col_meta[col] %>
+            <dt>
+              <span>{col}</span>
+              <small :if={meta && meta.type}>{meta.type}</small>
+              <small :if={staged?} class="lt-changed-tag">changed</small>
+            </dt>
+            <%= if col in @primary_keys do %>
+              <dd class={[is_nil(val) && "lt-null-text"]}>{render_cell(val, meta, @bytea_display)}</dd>
+            <% else %>
+              <dd class="lt-row-dd-edit">
+                <.field_input
+                  form={@form_id}
+                  name={col}
+                  col={meta}
+                  fk={@fk_options[col]}
+                  value={val}
+                  null_label="Set NULL"
+                />
+              </dd>
+            <% end %>
+          <% end %>
+        </dl>
+        <div class="lt-row-panel-foot">
+          <button type="submit" class="lt-btn lt-btn-go">Stage changes</button>
+          <button type="button" class="lt-btn lt-btn-ghost" phx-click="close_row" phx-target={@myself}>
+            Close
+          </button>
+        </div>
+      </form>
+
+      <dl :if={not @editable} class="lt-row-dl">
+        <%= for {col, cell} <- Enum.zip(@result_columns, @row) do %>
+          <% meta = @col_meta[col] %>
+          <dt>
+            <span>{col}</span>
+            <small :if={meta && meta.type}>{meta.type}</small>
+          </dt>
+          <dd class={[is_nil(cell) && "lt-null-text"]}>
+            <%= cond do %>
+              <% fk_clickable?(meta, cell) -> %>
+                <button
+                  type="button"
+                  class="lt-fk-link"
+                  phx-click="open_fk"
+                  phx-value-column={col}
+                  phx-value-value={Coercion.edit_value(cell, meta.type)}
+                  phx-target={@myself}
+                >
+                  {render_cell(cell, meta, @bytea_display)} → {meta.fk.table}
+                </button>
+              <% meta && meta.type in ["json", "jsonb"] and not is_nil(cell) -> %>
+                <pre class="lt-row-json"><code>{Phoenix.HTML.raw(highlight_json(pretty_json(cell)))}</code></pre>
+              <% true -> %>
+                {render_cell(cell, meta, @bytea_display)}
+            <% end %>
+          </dd>
+        <% end %>
+      </dl>
+    </aside>
+    """
+  end
+
+  defp structure_view(assigns) do
+    assigns =
+      assign(assigns,
+        can_edit?: not assigns.write_blocked? and not assigns.is_view?,
+        cols: (assigns.table_info && assigns.table_info.columns) || assigns.columns,
+        pks: (assigns.table_info && assigns.table_info.primary_keys) || assigns.primary_keys
+      )
+
+    ~H"""
+    <div class="lt-toolbar">
+      <button
+        type="button"
+        class="lt-btn lt-btn-ghost lt-btn-ic lt-hide-s"
+        phx-click="toggle_sidebar"
+        phx-target={@myself}
+        aria-pressed={to_string(@sidebar_open)}
+        aria-label={if @sidebar_open, do: "Hide the tables", else: "Show the tables"}
+      >
+        <.icon name="hero-bars-3" class="lt-icon" />
+      </button>
+
+      <form :if={@renaming_table} phx-submit="rename_table" phx-target={@myself} class="lt-acts">
+        <input
+          type="text"
+          name="name"
+          value={@selected_table}
+          aria-label="Table name"
+          autocomplete="off"
+          class="lt-input lt-mono lt-rename-input"
+        />
+        <button type="submit" class="lt-btn">Rename</button>
+        <button type="button" class="lt-btn lt-btn-ghost" phx-click="cancel_rename_table" phx-target={@myself}>
+          Cancel
+        </button>
+      </form>
+      <h2 :if={not @renaming_table} class="lt-tool-title lt-mono">{@selected_table}</h2>
+
+      <div class="lt-seg" role="group" aria-label="Rows or structure">
+        <button type="button" aria-pressed="false" phx-click="set_view" phx-value-view="data" phx-target={@myself}>
+          Rows
+        </button>
+        <button type="button" aria-pressed="true" phx-click="set_view" phx-value-view="structure" phx-target={@myself}>
+          Structure
+        </button>
+      </div>
+
+      <span class="lt-sp"></span>
+      <.table_menu write_blocked?={@write_blocked?} is_view?={@is_view?} myself={@myself} />
+      <.lock_button
+        lockable={@lockable}
+        locked={@locked}
+        can_unlock={@can_unlock}
+        read_only={@read_only}
+        target_label={@target_label}
+        myself={@myself}
+      />
+      <.frame_controls
+        show_row_count={@show_row_count}
+        bytea_display={@bytea_display}
+        editor_font_size={@editor_font_size}
+        fullscreen={@fullscreen}
+        myself={@myself}
+      />
+    </div>
+
+    <div class="lt-grid lt-structure">
+      <dl class="lt-tfacts">
+        <div>
+          <dt>Table</dt>
+          <dd class="lt-mono">{@selected_schema}.{@selected_table}</dd>
+        </div>
+        <div>
+          <dt>Rows</dt>
+          <dd class="lt-num">
+            <%= cond do %>
+              <% @is_view? -> %>A view
+              <% is_integer(@count) -> %>{format_number(@count)}
+              <% @table_info -> %>{format_number(@table_info.estimated_rows)}
+              <% true -> %>—
+            <% end %>
+          </dd>
+        </div>
+        <div>
+          <dt>Size</dt>
+          <dd title={@table_info && table_size_title(@table_info.stats)}>
+            {(@table_info && @table_info.stats && @table_info.stats.total_size) || "—"}
+            <span :if={@table_info && @table_info.stats} class="lt-mu">
+              with its indexes ({@table_info.stats.table_size} table · {@table_info.stats.index_size} indexes)
+            </span>
+          </dd>
+        </div>
+        <div>
+          <dt>Row-level security</dt>
+          <dd>{if @table_info && @table_info.row_level_security?, do: "On", else: "Off"}</dd>
+        </div>
+      </dl>
+
+      <div class="lt-sub">
+        <span class="lt-h2">Columns</span>
+        <span class="lt-ct">{length(@cols)}</span>
+      </div>
+
+      <table class="lt-struct-table">
+        <thead>
+          <tr>
+            <th>Column</th>
+            <th>Type</th>
+            <th :if={@can_edit?}>Length</th>
+            <th :if={@can_edit?}>Scale</th>
+            <th>Can be empty</th>
+            <th>Points to</th>
+            <th :if={@can_edit?}></th>
+          </tr>
+        </thead>
+        <tbody>
+          <%= for c <- @cols do %>
+            <%= if @can_edit? do %>
+              <% form_id = "lt-col-#{dom_suffix(c.name)}" %>
+              <tr>
+                <td>
+                  <form id={form_id} phx-submit="update_column" phx-target={@myself}>
+                    <input type="hidden" name="from" value={c.name} />
+                  </form>
+                  <input
+                    type="text"
+                    form={form_id}
+                    name="name"
+                    value={c.name}
+                    aria-label={"Column name #{c.name}"}
+                    autocomplete="off"
+                    class="lt-input lt-mono lt-col-name-in"
+                  />
+                </td>
+                <td>
+                  <select form={form_id} name="type" aria-label={"Column type for #{c.name}"} class="lt-input lt-mono">
+                    <option :for={t <- type_options()} value={t} selected={base_type(c.type) == t}>{t}</option>
+                  </select>
+                </td>
+                <td>
+                  <input
+                    type="number"
+                    min="1"
+                    form={form_id}
+                    name="length"
+                    placeholder="—"
+                    aria-label={"Length or precision for #{c.name}"}
+                    class="lt-input lt-len-in"
+                  />
+                </td>
+                <td>
+                  <input
+                    type="number"
+                    min="0"
+                    form={form_id}
+                    name="scale"
+                    placeholder="—"
+                    aria-label={"Scale for #{c.name}"}
+                    class="lt-input lt-scale-in"
+                  />
+                </td>
+                <td>
+                  <input type="hidden" form={form_id} name="nullable" value="false" />
+                  <input
+                    type="checkbox"
+                    form={form_id}
+                    name="nullable"
+                    value="true"
+                    checked={c.nullable}
+                    class="lt-ck"
+                    aria-label={"#{c.name} can be empty"}
+                  />
+                </td>
+                <td class="lt-mono lt-mu">
+                  {if c.fk, do: "#{c.fk.table}.#{c.fk.column}", else: "—"}
+                </td>
+                <td class="lt-td-r">
+                  <button type="submit" form={form_id} class="lt-btn">Apply</button>
+                  <button
+                    type="button"
+                    class="lt-btn lt-btn-ghost lt-btn-ic lt-btn-danger"
+                    phx-click="drop_column"
+                    phx-value-column={c.name}
+                    phx-target={@myself}
+                    data-confirm={"Drop column \"#{c.name}\"? This permanently deletes its data."}
+                    aria-label={"Drop column #{c.name}"}
+                    title="Drop column"
+                  >
+                    <.icon name="hero-trash" class="lt-icon" />
+                  </button>
+                </td>
+              </tr>
+            <% else %>
+              <tr>
+                <td class="lt-mono">
+                  <span :if={c.name in @pks} class="lt-pk-icon" title="Primary key">
+                    <.icon name="hero-key" class="lt-icon lt-icon-xs" />
+                  </span>
+                  {c.name}
+                </td>
+                <td class="lt-mono lt-mu">{c.type}</td>
+                <td>{if c.nullable, do: "Yes", else: "No"}</td>
+                <td>
+                  <%= if c.fk do %>
+                    <button
+                      type="button"
+                      class="lt-fk-link lt-mono"
+                      phx-click="select_table"
+                      phx-value-table={c.fk.table}
+                      phx-target={@myself}
+                    >
+                      {c.fk.table}.{c.fk.column}
+                    </button>
+                  <% else %>
+                    <span class="lt-mu">—</span>
+                  <% end %>
+                </td>
+              </tr>
+            <% end %>
+          <% end %>
+
+          <tr :if={@can_edit?}>
+            <td>
+              <form id="lt-add-column-form" phx-submit="add_column" phx-target={@myself}></form>
+              <input
+                type="text"
+                form="lt-add-column-form"
+                name="name"
+                placeholder="new_column"
+                aria-label="New column name"
+                autocomplete="off"
+                class="lt-input lt-mono lt-col-name-in"
+              />
+            </td>
+            <td>
+              <select form="lt-add-column-form" name="type" aria-label="New column type" class="lt-input lt-mono">
+                <option :for={t <- type_options()} value={t} selected={t == "text"}>{t}</option>
+              </select>
+            </td>
+            <td>
+              <input
+                type="number"
+                min="1"
+                form="lt-add-column-form"
+                name="length"
+                placeholder="—"
+                aria-label="New column length or precision"
+                class="lt-input lt-len-in"
+              />
+            </td>
+            <td>
+              <input
+                type="number"
+                min="0"
+                form="lt-add-column-form"
+                name="scale"
+                placeholder="—"
+                aria-label="New column scale"
+                class="lt-input lt-scale-in"
+              />
+            </td>
+            <td>
+              <input type="hidden" form="lt-add-column-form" name="nullable" value="false" />
+              <input
+                type="checkbox"
+                form="lt-add-column-form"
+                name="nullable"
+                value="true"
+                checked
+                class="lt-ck"
+                aria-label="The new column can be empty"
+              />
+            </td>
+            <td></td>
+            <td class="lt-td-r">
+              <button type="submit" form="lt-add-column-form" class="lt-btn">
+                <.icon name="hero-plus" class="lt-icon" /> Add column
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="lt-sub">
+        <span class="lt-h2">Constraints</span>
+      </div>
+      <table class="lt-struct-table">
+        <tbody>
+          <tr :for={con <- (@table_info && @table_info.constraints) || []}>
+            <td class="lt-mono">{con.name}</td>
+            <td>{con.type}</td>
+            <td class="lt-mono lt-mu">{con.definition}</td>
+            <td :if={@can_edit?} class="lt-td-r">
+              <button
+                type="button"
+                class="lt-btn lt-btn-danger"
+                phx-click="drop_constraint"
+                phx-value-constraint={con.name}
+                phx-target={@myself}
+                data-confirm={"Drop constraint #{con.name}?"}
+              >
+                Drop
+              </button>
+            </td>
+          </tr>
+          <tr :if={((@table_info && @table_info.constraints) || []) == []}>
+            <td class="lt-mu">No constraints.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="lt-sub">
+        <span class="lt-h2">Indexes</span>
+      </div>
+      <table class="lt-struct-table">
+        <tbody>
+          <tr :for={idx <- (@table_info && @table_info.indexes) || []}>
+            <td class="lt-mono">{idx.name}</td>
+            <td class="lt-mono lt-mu">{idx.definition}</td>
+            <td :if={@can_edit?} class="lt-td-r">
+              <button
+                type="button"
+                class="lt-btn lt-btn-danger"
+                phx-click="drop_index"
+                phx-value-index={idx.name}
+                phx-target={@myself}
+                data-confirm={"Drop index #{idx.name}?"}
+              >
+                Drop
+              </button>
+            </td>
+          </tr>
+          <tr :if={((@table_info && @table_info.indexes) || []) == []}>
+            <td class="lt-mu">No indexes.</td>
+          </tr>
+          <tr :if={@can_edit?}>
+            <td>
+              <form id="lt-create-index-form" phx-submit="create_index" phx-target={@myself}></form>
+              <input
+                type="text"
+                form="lt-create-index-form"
+                name="name"
+                placeholder="index_name"
+                aria-label="New index name"
+                class="lt-input lt-mono"
+              />
+            </td>
+            <td>
+              <input
+                type="text"
+                form="lt-create-index-form"
+                name="columns"
+                placeholder="columns, comma-separated"
+                aria-label="Index columns"
+                class="lt-input lt-mono"
+              />
+            </td>
+            <td class="lt-td-r">
+              <button type="submit" form="lt-create-index-form" class="lt-btn">
+                <.icon name="hero-plus" class="lt-icon" /> Create index
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="lt-footer">
+      <span role="status">
+        <%= if @can_edit? do %>
+          Apply changes one column at once. Dropping asks first.
+        <% else %>
+          Unlock editing to change columns, constraints and indexes.
+        <% end %>
+      </span>
+    </div>
+    """
+  end
+
+  defp new_table_view(assigns) do
+    ~H"""
+    <div class="lt-toolbar">
+      <h2 class="lt-tool-title">New table in {@selected_schema}</h2>
+      <span class="lt-sp"></span>
+      <.lock_button
+        lockable={@lockable}
+        locked={@locked}
+        can_unlock={@can_unlock}
+        read_only={@read_only}
+        target_label={@target_label}
+        myself={@myself}
+      />
+      <.frame_controls
+        show_row_count={@show_row_count}
+        bytea_display={@bytea_display}
+        editor_font_size={@editor_font_size}
+        fullscreen={@fullscreen}
+        myself={@myself}
+      />
+    </div>
+
+    <form
+      phx-change="sync_new_table"
+      phx-submit="create_table"
+      phx-target={@myself}
+      class="lt-grid lt-new-table-form"
+    >
+      <label class="lt-form-label">
+        Table name
+        <input
+          type="text"
+          name="table"
+          value={@new_table_name}
+          placeholder="my_table"
+          autocomplete="off"
+          class="lt-input lt-mono"
+        />
+      </label>
+
+      <div>
+        <div class="lt-h2 lt-mb-6">Columns</div>
+        <table class="lt-struct-table lt-struct-table-auto">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Type</th>
+              <th>Length</th>
+              <th>Scale</th>
+              <th>Can be empty</th>
+              <th>Primary key</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr :for={{c, i} <- Enum.with_index(@new_columns)}>
+              <td>
+                <input
+                  type="text"
+                  name={"col[#{i}][name]"}
+                  value={c.name}
+                  placeholder="column"
+                  aria-label="Column name"
+                  autocomplete="off"
+                  class="lt-input lt-mono lt-col-name-in"
+                />
+              </td>
+              <td>
+                <select name={"col[#{i}][type]"} aria-label="Column type" class="lt-input lt-mono">
+                  <option :for={t <- type_options()} value={t} selected={base_type(c.type) == t}>{t}</option>
+                </select>
+              </td>
+              <td>
+                <input
+                  type="number"
+                  min="1"
+                  name={"col[#{i}][length]"}
+                  value={Map.get(c, :length, "")}
+                  placeholder="—"
+                  aria-label="Length or precision"
+                  class="lt-input lt-len-in"
+                />
+              </td>
+              <td>
+                <input
+                  type="number"
+                  min="0"
+                  name={"col[#{i}][scale]"}
+                  value={Map.get(c, :scale, "")}
+                  placeholder="—"
+                  aria-label="Scale"
+                  class="lt-input lt-scale-in"
+                />
+              </td>
+              <td>
+                <input type="hidden" name={"col[#{i}][nullable]"} value="false" />
+                <input
+                  type="checkbox"
+                  name={"col[#{i}][nullable]"}
+                  value="true"
+                  checked={c.nullable}
+                  class="lt-ck"
+                  aria-label="Can be empty"
+                />
+              </td>
+              <td>
+                <input type="hidden" name={"col[#{i}][primary_key]"} value="false" />
+                <input
+                  type="checkbox"
+                  name={"col[#{i}][primary_key]"}
+                  value="true"
+                  checked={c.primary_key}
+                  class="lt-ck"
+                  aria-label="Primary key"
+                />
+              </td>
+              <td>
+                <button
+                  type="button"
+                  class="lt-btn lt-btn-ghost lt-btn-ic"
+                  phx-click="remove_column_row"
+                  phx-value-index={i}
+                  phx-target={@myself}
+                  aria-label="Remove this column"
+                >
+                  <.icon name="hero-x-mark" class="lt-icon" />
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <button
+          type="button"
+          class="lt-btn lt-btn-ghost lt-mt-6"
+          phx-click="add_column_row"
+          phx-target={@myself}
+        >
+          <.icon name="hero-plus" class="lt-icon" /> Add column
+        </button>
+      </div>
+
+      <div class="lt-acts">
+        <button type="submit" class="lt-btn lt-btn-go">Create table</button>
+        <button
+          type="button"
+          class="lt-btn lt-btn-ghost"
+          phx-click="set_view"
+          phx-value-view="data"
+          phx-target={@myself}
+        >
+          Cancel
+        </button>
+      </div>
+    </form>
+    """
+  end
+
+  defp sql_view(assigns) do
+    assigns =
+      assign(assigns,
+        sql_chart_points: chart_points(assigns.sql_columns, assigns.sql_rows)
+      )
+
+    ~H"""
+    <div class="lt-toolbar">
+      <button
+        type="button"
+        class="lt-btn lt-btn-ghost lt-btn-ic lt-hide-s"
+        phx-click="toggle_sidebar"
+        phx-target={@myself}
+        aria-pressed={to_string(@sidebar_open)}
+        aria-label={if @sidebar_open, do: "Hide the tables", else: "Show the tables"}
+      >
+        <.icon name="hero-bars-3" class="lt-icon" />
+      </button>
+      <h2 class="lt-tool-title">SQL</h2>
+      <span class="lt-mu lt-hide-s">
+        <%= cond do %>
+          <% @write_blocked? or @sql_mode == :read_only -> %>
+            Read only: SELECT and EXPLAIN.
+          <% @sql_mode == :guarded -> %>
+            Writing is on{target_suffix(@target_label, "for")}. DROP, TRUNCATE, and DELETE or UPDATE without WHERE ask first.
+          <% true -> %>
+            Writing is on{target_suffix(@target_label, "for")}.
+        <% end %>
+      </span>
+      <span class="lt-sp"></span>
+      <.lock_button
+        lockable={@lockable}
+        locked={@locked}
+        can_unlock={@can_unlock}
+        read_only={@read_only}
+        target_label={@target_label}
+        myself={@myself}
+      />
+      <.frame_controls
+        show_row_count={@show_row_count}
+        bytea_display={@bytea_display}
+        editor_font_size={@editor_font_size}
+        fullscreen={@fullscreen}
+        myself={@myself}
+      />
+    </div>
+
+    <div class="lt-sql-wrap" data-sql-error-token={@sql_error_token}>
+      <form phx-submit="run_sql" phx-change="sql_change" phx-target={@myself} class="lt-sql-form">
+        <.editor
+          id={"#{@dom_id}-sql-editor"}
+          name="sql"
+          rows={7}
+          language={LiveCode.Languages.SQL}
+          value={@sql_text}
+          context={@editor_context}
+          diagnostics={if @sql_error, do: [%LiveCode.Diagnostic{message: @sql_error, severity: :error}], else: []}
+          class="lt-sql-editor"
+        />
+        <div class="lt-acts">
+          <button
+            id={"#{@dom_id}-run-sql"}
+            type="submit"
+            name="action"
+            value="run"
+            class="lt-btn lt-btn-dark"
+            data-confirm={@sql_mode not in [:guarded] and not @write_blocked? and dangerous_sql?(@sql_text) && "Run potentially destructive SQL?"}
+          >
+            <.icon name="hero-play" class="lt-icon lt-icon-xs" />
+            <span>Run</span>
+            <span class="lt-kbd">⌘↵</span>
+          </button>
+          <button type="submit" name="action" value="explain" class="lt-btn">Explain</button>
+          <button type="submit" name="action" value="analyze" class="lt-btn">Analyze</button>
+          <span class="lt-sp"></span>
+          <input
+            type="text"
+            form={"#{@dom_id}-save-sql"}
+            name="name"
+            value={@sql_query_name}
+            placeholder="Name for this query"
+            aria-label="Name for this query"
+            class="lt-input lt-qname-in"
+          />
+          <button type="submit" form={"#{@dom_id}-save-sql"} class="lt-btn">Save query</button>
+        </div>
+      </form>
+      <form id={"#{@dom_id}-save-sql"} phx-submit="save_sql_query" phx-target={@myself} hidden>
+        <input type="hidden" name="sql" value={@sql_text} />
+      </form>
+    </div>
+
+    <%= if @sql_columns != [] do %>
+      <div class="lt-footer lt-sql-result-bar">
+        <span class="lt-num">
+          {if @sql_duration_ms, do: "#{@sql_duration_ms} ms · ", else: ""}{format_number(length(@sql_rows))} {if length(@sql_rows) == 1, do: "row", else: "rows"}
+        </span>
+        <span class="lt-sp"></span>
+        <button type="button" class="lt-btn lt-btn-ghost" phx-click="copy_sql_json" phx-target={@myself}>
+          <.icon name="hero-clipboard" class="lt-icon" /> Copy JSON
+        </button>
+        <button type="button" class="lt-btn lt-btn-ghost" phx-click="export_sql" phx-value-format="json" phx-target={@myself}>
+          <.icon name="hero-arrow-down-tray" class="lt-icon" /> Export JSON
+        </button>
+        <button type="button" class="lt-btn lt-btn-ghost" phx-click="export_sql" phx-value-format="csv" phx-target={@myself}>
+          <.icon name="hero-arrow-down-tray" class="lt-icon" /> Export CSV
+        </button>
+        <button
+          :if={@sql_chart_points != []}
+          type="button"
+          class={["lt-btn lt-btn-ghost lt-btn-ic", @sql_chart_open && "lt-btn-on"]}
+          phx-click="toggle_sql_chart"
+          phx-target={@myself}
+          aria-pressed={to_string(@sql_chart_open)}
+          aria-label="Quick chart"
+          title="Quick chart"
+        >
+          <.icon name="hero-chart-bar" class="lt-icon" />
+        </button>
+      </div>
+
+      <.chart_render
+        :if={@sql_chart_open and @sql_chart_points != []}
+        points={@sql_chart_points}
+        kind={@chart_kind}
+        title="Quick chart"
+        myself={@myself}
+        on_close="toggle_sql_chart"
+        close_value=""
+      />
+
+      <div class="lt-grid lt-sql-results">
+        <table class="lt-table" aria-label="Query result">
+          <thead>
+            <tr>
+              <th :for={col <- @sql_columns} class="lt-th">{col}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr :for={row <- @sql_rows} class="lt-row">
+              <td :for={cell <- row} class="lt-td">{render_cell(cell, nil, @bytea_display)}</td>
+            </tr>
+            <tr :if={@sql_rows == []}>
+              <td colspan={length(@sql_columns)} class="lt-empty-row">No rows returned.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    <% else %>
+      <div class="lt-empty">
+        <p>Run a statement to see its rows here.</p>
+      </div>
+    <% end %>
+    """
+  end
+
+  defp pretty_json(value) when is_binary(value) do
+    case Jason.decode(value) do
+      {:ok, decoded} -> Jason.encode!(decoded, pretty: true)
+      _ -> value
+    end
+  end
+
+  defp pretty_json(value), do: Jason.encode!(value, pretty: true)
 
   defp fk_clickable?(%{fk: fk}, value), do: not is_nil(fk) and not is_nil(value)
   defp fk_clickable?(_col_meta, _value), do: false
@@ -3328,6 +4527,7 @@ defmodule Lantern.Explorer do
   attr(:col, :map, default: nil)
   attr(:fk, :list, default: nil)
   attr(:value, :any, default: nil)
+  attr(:null_label, :string, default: "∅")
 
   defp field_input(assigns) do
     meta = assigns.col
@@ -3443,11 +4643,11 @@ defmodule Lantern.Explorer do
       <button
         :if={@nullable}
         type="button"
-        class="lt-null"
+        class={["lt-null", @null_label != "∅" && "lt-btn lt-btn-ghost lt-null-text-btn"]}
         title="Set NULL"
         aria-label={"Set #{@name} to NULL"}
       >
-        ∅
+        {@null_label}
       </button>
     </div>
     """

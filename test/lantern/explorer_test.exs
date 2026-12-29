@@ -73,6 +73,33 @@ defmodule Lantern.ExplorerTest do
     refute html =~ ~s(phx-click="drop_table")
   end
 
+  test "lockable mode renders Read only button when locked and Editing label when unlocked" do
+    locked_html =
+      render_component(Lantern.Explorer,
+        id: "lantern-lock",
+        source: Lantern.TestDB.url(),
+        lockable: true,
+        target_label: "staging"
+      )
+
+    assert locked_html =~ "Read only"
+    assert locked_html =~ ~s(phx-click="ask_unlock")
+    refute locked_html =~ "New row"
+
+    unlocked_html =
+      render_component(Lantern.Explorer,
+        id: "lantern-unlock",
+        source: Lantern.TestDB.url(),
+        lockable: true,
+        locked: false,
+        target_label: "staging"
+      )
+
+    assert unlocked_html =~ "Editing staging"
+    assert unlocked_html =~ ~s(phx-click="lock")
+    assert unlocked_html =~ "New row"
+  end
+
   defp with_conn(fun) do
     {:ok, source} = Lantern.Source.from(Lantern.TestDB.url())
     {:ok, conn} = Postgrex.start_link(Lantern.Source.to_postgrex_opts(source))
