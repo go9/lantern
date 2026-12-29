@@ -16,18 +16,14 @@ export const LanternGrid = {
     this.table = this.el.dataset.table
     this._dragMove = null
     this._dragUp = null
-    this.storageKey = `lantern:${this.el.id}:sql-state`
+    this._restoreSqlState()
 
-    try {
-      const stored = JSON.parse(localStorage.getItem(this.storageKey) || "{}")
-      this.pushEventTo(this.el, "restore_sql_state", {
-        saved_queries: stored.saved_queries || [],
-        sql_history: stored.sql_history || [],
-      })
-    } catch {}
-
-    this.handleEvent("lantern:persist-sql-state", ({ saved_queries, sql_history }) => {
-      localStorage.setItem(this.storageKey, JSON.stringify({ saved_queries, sql_history }))
+    this.handleEvent("lantern:persist-sql-state", ({ storage_key, saved_queries, sql_history }) => {
+      // LiveView broadcasts push events to every mounted grid.
+      if (storage_key !== this.el.dataset.storageKey) return
+      try {
+        localStorage.setItem(`lantern:${storage_key}:sql-state`, JSON.stringify({ saved_queries, sql_history }))
+      } catch {}
     })
 
     this.handleEvent("lantern:download", ({ filename, mime, content }) => {
@@ -313,7 +309,22 @@ export const LanternGrid = {
     })
   },
 
+  _restoreSqlState() {
+    const key = this.el.dataset.storageKey
+    if (this.storageKey === key) return
+    this.storageKey = key
+    try {
+      const stored = JSON.parse(localStorage.getItem(`lantern:${key}:sql-state`) || "{}")
+      this.pushEventTo(this.el, "restore_sql_state", {
+        storage_key: key,
+        saved_queries: stored.saved_queries || [],
+        sql_history: stored.sql_history || [],
+      })
+    } catch {}
+  },
+
   updated() {
+    this._restoreSqlState()
     this._markSqlError()
 
     // Drop stored widths when the user navigates to a different table — the

@@ -253,6 +253,7 @@ defmodule Lantern do
     * `:filters` — safe filter descriptors (`%{column:, op:, value:}`) combined with AND
     * `:sort_by` — column name (validated against the live column list)
     * `:sort_dir` — `:asc` (default) or `:desc`
+    * `:max_rows`, `:max_bytes`, `:statement_timeout` — see `run_query/3`. Always read-only.
     * `:limit` — default #{@default_limit}
     * `:offset` — default 0
     * `:count` — `:exact` (default) or `false` to skip `COUNT(*)`
@@ -270,7 +271,7 @@ defmodule Lantern do
     offset = Keyword.get(opts, :offset, 0)
     count_mode = Keyword.get(opts, :count, :exact)
 
-    Connection.run(source, fn conn ->
+    bounded_query(source, where_clause || "", opts, true, fn conn, limits ->
       with {:ok, cols} <- fetch_columns(conn, schema, table),
            names = Enum.map(cols, & &1.name),
            :ok <- ensure_sort_valid(sort_by, names),
@@ -280,33 +281,119 @@ defmodule Lantern do
         {select_sql, _} =
           SQL.select(schema, table, effective_where, sort_by, sort_dir, limit, offset)
 
-        with {:ok, %{columns: result_cols, rows: rows}} <- run_sql(conn, select_sql, params),
+        with {:ok, page} <- stream_result(conn, select_sql, params, limits),
              {:ok, count, count_kind} <-
-               query_count(conn, schema, table, effective_where, params, count_mode) do
-          {:ok, %{columns: result_cols, rows: rows, count: count, count_kind: count_kind}}
+               query_count(conn, schema, table, effective_where, params, count_mode, limits) do
+          {:ok, Map.merge(page, %{count: count, count_kind: count_kind})}
         end
       end
     end)
   end
 
   @doc """
-  Runs an operator-supplied SQL statement and returns its columns and rows.
+  Executes one statement with optional `:params`. Set `:read_only` to true to
+  enforce a PostgreSQL read-only transaction. The default allows writes for
+  trusted operators. Use a restricted database role for untrusted SQL.
 
-  This is intentionally a low-level escape hatch for trusted database workspaces.
-  Embedders should expose it only to operators who are allowed to run arbitrary SQL
-  against the configured connection.
+  Both this function and `query/3` accept positive integer `:max_rows` (500),
+  `:max_bytes` (8_000_000 encoded row bytes) and `:statement_timeout` (5000 ms).
+  Row overflow sets `:truncated`. Byte overflow aborts the transaction.
   """
   @spec run_query(source(), String.t(), keyword()) :: {:ok, map()} | {:error, String.t()}
   def run_query(source, sql, opts \\ []) when is_binary(sql) do
     params = Keyword.get(opts, :params, [])
     started = System.monotonic_time(:millisecond)
 
-    Connection.run(source, fn conn ->
-      with {:ok, %{columns: columns, rows: rows}} <- run_sql(conn, sql, params) do
+    bounded_query(source, sql, opts, Keyword.get(opts, :read_only, false), fn conn, limits ->
+      with {:ok, result} <- stream_result(conn, sql, params, limits) do
         duration_ms = max(0, System.monotonic_time(:millisecond) - started)
-        {:ok, %{columns: columns || [], rows: rows || [], duration_ms: duration_ms}}
+        {:ok, Map.put(result, :duration_ms, duration_ms)}
       end
     end)
+  end
+
+  # Read-only transactions still permit external effects and session changes.
+  # Reject Unicode-escaped identifiers too, which can hide a blocked name.
+  @blocked ~r/\b(dblink\w*|postgres_fdw|pg_terminate_backend|pg_cancel_backend|pg_notify|set_config|setval|nextval|lo_\w+|pg_advisory_\w+|copy|call|do|listen|notify|prepare|execute)\b|u&"/i
+
+  defp bounded_query(source, sql, opts, read_only, fun) do
+    rows = Keyword.get(opts, :max_rows, 500)
+    bytes = Keyword.get(opts, :max_bytes, 8_000_000)
+    timeout = Keyword.get(opts, :statement_timeout, 5000)
+
+    cond do
+      not (is_boolean(read_only) and is_integer(rows) and rows > 0 and is_integer(bytes) and
+             bytes > 0 and timeout in 1..2_147_483_647) ->
+        {:error, "Invalid query options"}
+
+      read_only and Regex.match?(@blocked, sql) ->
+        {:error, "Statement blocked in read-only mode"}
+
+      true ->
+        Connection.run(source, fn conn ->
+          Postgrex.transaction(
+            conn,
+            fn tx ->
+              if read_only do
+                Postgrex.query!(tx, "SET LOCAL transaction_read_only = on", [])
+                # Pin the snapshot before accepting any operator SQL.
+                Postgrex.query!(tx, "SELECT 1", [])
+              end
+
+              Postgrex.query!(tx, "SET LOCAL statement_timeout = #{timeout}", [])
+
+              case fun.(tx, {rows, bytes}) do
+                {:ok, result} -> result
+                {:error, reason} -> Postgrex.rollback(tx, reason)
+              end
+            end,
+            timeout: timeout + 5000
+          )
+          |> case do
+            {:error, :rollback} -> {:error, "Query transaction rolled back"}
+            result -> result
+          end
+        end)
+    end
+  rescue
+    _error in [DBConnection.EncodeError, ArgumentError] ->
+      {:error, "Invalid query parameters"}
+
+    error in [Postgrex.Error, DBConnection.ConnectionError] ->
+      {:error, format_error(error)}
+  end
+
+  defp stream_result(conn, sql, params, {max_rows, max_bytes}) do
+    # Bound each fetch as well as the accumulated result.
+    conn
+    |> Postgrex.stream(sql, params, max_rows: min(max_rows + 1, 8))
+    |> Enum.reduce_while({[], [], 0, 0}, fn result, {columns, acc, n, bytes} ->
+      columns = result.columns || columns
+      rows = result.rows || []
+      kept = Enum.take(rows, max_rows - n)
+      size = bytes + :erlang.external_size(kept)
+
+      cond do
+        size > max_bytes and kept != [] ->
+          {:halt, {:error, "Query result exceeds the byte limit"}}
+
+        length(kept) < length(rows) ->
+          {:halt, {columns, Enum.reverse(kept, acc), true}}
+
+        true ->
+          {:cont, {columns, Enum.reverse(kept, acc), n + length(kept), size}}
+      end
+    end)
+    |> case do
+      {:error, _} = error ->
+        error
+
+      {columns, rows, true} ->
+        {:ok, %{columns: columns, rows: Enum.reverse(rows), truncated: true}}
+
+      {columns, rows, _, _} ->
+        {:ok, %{columns: columns, rows: Enum.reverse(rows), truncated: false}}
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -1026,13 +1113,16 @@ defmodule Lantern do
   defp combine_where(_raw, _safe, _params),
     do: {:error, "Use either raw SQL filter or safe filters, not both"}
 
-  defp query_count(_conn, _schema, _table, _where_clause, _params, false), do: {:ok, nil, :none}
+  defp query_count(_conn, _schema, _table, _where_clause, _params, false, _limits),
+    do: {:ok, nil, :none}
 
-  defp query_count(conn, schema, table, where_clause, params, _mode) do
+  defp query_count(conn, schema, table, where_clause, params, _mode, limits) do
     {count_sql, _} = SQL.count(schema, table, where_clause)
 
-    with {:ok, %{rows: [[count]]}} <- run_sql(conn, count_sql, params) do
-      {:ok, count, :exact}
+    case stream_result(conn, count_sql, params, limits) do
+      {:ok, %{rows: [[count]], truncated: false}} when is_integer(count) -> {:ok, count, :exact}
+      {:ok, _} -> {:error, "Invalid count result"}
+      error -> error
     end
   end
 

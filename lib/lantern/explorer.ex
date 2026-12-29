@@ -28,20 +28,20 @@ defmodule Lantern.Explorer do
     * `:style` — inline root style, useful for setting `--lt-*` CSS variables.
     * `:allow_raw_filter` — when `true`, exposes a raw SQL filter input that
       is appended after `WHERE`. Default `false`. **Enable only for trusted
-      operators**: a user-supplied fragment can execute arbitrary SQL (data-
-      modifying CTEs, sub-selects, etc.) under the connection role's
+      operators**: a user-supplied fragment can call functions and read other
+      tables under the connection role's
       privileges. Lantern explicitly never sees the filter as
       parameterizable input — it's a literal SQL fragment.
     * `:allow_sql_workspace` — when `true`, exposes a SQL workspace. Default `false`.
-    * `:sql_mode` — `:trusted` (default when SQL workspace is enabled) or `:read_only`.
+    * `:sql_mode` — `:trusted` (default), `:guarded`, `:read_only` or `:off`.
     * `:read_only` — when `true`, the explorer is browse-only: inline editing,
       row insertion, bulk delete, and all DDL are hidden in the UI and refused
-      server-side, and the SQL workspace accepts `SELECT`/`EXPLAIN` only.
+      server-side, and SQL runs in a PostgreSQL read-only transaction.
       Default `false`. Useful for public or untrusted-viewer deployments.
     * `:lockable` — when `true` (and `:read_only` is `false`), editing starts
       locked behind a toolbar lock button (`Read only` / `Editing ...`). While
       locked, all write controls are hidden, all write events are refused
-      server-side, and SQL is restricted to `SELECT`/`EXPLAIN`. Default `false`.
+      server-side, and SQL runs in a PostgreSQL read-only transaction. Default `false`.
     * `:locked` — initial lock state when `:lockable` is `true`. Default `true`.
     * `:can_unlock` — when `false`, the lock button cannot be unlocked (e.g. for
       non-managers) and server-side unlock is refused. Default `true`.
@@ -52,6 +52,13 @@ defmodule Lantern.Explorer do
       unlock dialog warns that changes reach production immediately and requires
       typing this exact text before unlocking.
     * `:notice` — optional subtle footer text (e.g. for masked branches).
+    * `:authorize_unlock` and `:authorize_change` — callbacks taking trimmed confirmation
+      text or an action atom respectively. Return `:ok` or `{:error, message}`.
+    * `:on_lock` — zero-arity notification when the user locks editing.
+    * `:on_query` — receives `%{sql: sql, read_only: boolean, row_count: count}`
+      for workspace SQL attempts after authorization. Count is nil on error.
+    * `:storage_key` — user and branch scope for browser SQL state. Defaults to component id.
+    * `:max_rows`, `:max_bytes`, `:statement_timeout` — see `Lantern.run_query/3`.
     * `:on_change` — optional 1-arity callback invoked after every committed
       data or schema change with `%{action: atom, schema: String.t(), table: String.t() | nil, details: map}`.
 
@@ -93,8 +100,22 @@ defmodule Lantern.Explorer do
 
   @impl true
   def update(assigns, socket) do
-    source_changed? =
-      socket.assigns[:loaded] == true and socket.assigns[:source] != assigns.source
+    storage_key = Map.get(assigns, :storage_key) || Map.get(assigns, :id, "lantern")
+
+    reset? =
+      socket.assigns[:loaded] != true or socket.assigns.source != assigns.source or
+        socket.assigns.storage_key != storage_key
+
+    limits = assigns |> Map.take([:max_rows, :max_bytes, :statement_timeout]) |> Map.to_list()
+
+    page_size =
+      case limits[:max_rows] do
+        n when is_integer(n) and n > 0 -> min(n, @page_size)
+        _ -> @page_size
+      end
+
+    was_lockable = socket.assigns[:lockable] == true
+    was_blocked = reset? or write_blocked?(socket.assigns)
 
     lockable = Map.get(assigns, :lockable, false) == true
     read_only = Map.get(assigns, :read_only, false) == true
@@ -103,6 +124,13 @@ defmodule Lantern.Explorer do
     socket =
       socket
       |> assign(:source, assigns.source)
+      |> assign(:storage_key, storage_key)
+      |> assign(:limits, limits)
+      |> assign(:page_size, page_size)
+      |> assign(:authorize_unlock, assigns[:authorize_unlock])
+      |> assign(:authorize_change, assigns[:authorize_change])
+      |> assign(:on_lock, assigns[:on_lock])
+      |> assign(:on_query, assigns[:on_query])
       |> assign(:allow_raw_filter, Map.get(assigns, :allow_raw_filter, false))
       |> assign(:allow_sql_workspace, Map.get(assigns, :allow_sql_workspace, false))
       |> assign(:read_only, read_only)
@@ -119,32 +147,36 @@ defmodule Lantern.Explorer do
       |> assign(:theme, normalize_theme(Map.get(assigns, :theme, :system)))
       |> assign(:style, Map.get(assigns, :style, nil))
 
-    # Re-lock whenever the host switches source, flips lockable on, or revokes can_unlock.
-    socket =
-      cond do
-        source_changed? or socket.assigns[:loaded] != true ->
-          locked = if lockable, do: Map.get(assigns, :locked, true) == true, else: false
-          assign(socket, :locked, locked)
+    locked =
+      lockable and
+        (not can_unlock or read_only or
+           Map.get(assigns, :locked, reset? or not was_lockable or socket.assigns.locked) != false)
 
-        not can_unlock and lockable ->
-          assign(socket, :locked, true)
-
-        Map.has_key?(assigns, :locked) ->
-          assign(socket, :locked, assigns.locked == true)
-
-        true ->
-          socket
-      end
+    socket = assign(socket, :locked, locked)
 
     cond do
-      # First mount, or `:source` swapped to a different database — load (or
-      # reload) tables and clear stale state so we don't leak rows across DBs.
-      source_changed? or socket.assigns[:loaded] != true ->
-        {:ok, init_state(socket)}
-
-      true ->
-        {:ok, socket}
+      reset? -> {:ok, init_state(socket)}
+      not was_blocked and write_blocked?(socket.assigns) -> {:ok, clear_edits(socket)}
+      true -> {:ok, socket}
     end
+  end
+
+  defp clear_edits(socket) do
+    view =
+      if socket.assigns.active_view == :new_table, do: :data, else: socket.assigns.active_view
+
+    assign(socket,
+      pending_changes: [],
+      sql_pending: nil,
+      show_pending_sql: false,
+      editing: nil,
+      inserting: false,
+      renaming_table: false,
+      dialog: nil,
+      active_view: view,
+      new_table_name: "",
+      new_columns: [empty_column(:first)]
+    )
   end
 
   defp init_state(socket) do
@@ -219,6 +251,7 @@ defmodule Lantern.Explorer do
       |> assign(:sql_text, default_sql(selected_schema, selected))
       |> assign(:sql_columns, [])
       |> assign(:sql_rows, [])
+      |> assign(:sql_truncated, false)
       |> assign(:sql_duration_ms, nil)
       |> assign(:sql_chart_open, false)
       |> assign(:sql_error, nil)
@@ -262,33 +295,29 @@ defmodule Lantern.Explorer do
 
   def handle_event("unlock", params, socket) do
     expected = socket.assigns.confirm_unlock_text
-    typed = params |> Map.get("confirm", "") |> String.trim()
+    confirm = Map.get(params, "confirm", "")
+    typed = is_binary(confirm) && String.trim(confirm)
 
     cond do
-      not (socket.assigns.lockable and socket.assigns.can_unlock and not socket.assigns.read_only) ->
+      not (socket.assigns.lockable and socket.assigns.locked and socket.assigns.can_unlock and
+               not socket.assigns.read_only) ->
         {:noreply, socket}
 
-      is_binary(expected) and expected != "" and typed != expected ->
+      not is_binary(typed) or (is_binary(expected) and expected != "" and typed != expected) ->
         {:noreply, assign(socket, :unlock_error, "Type #{expected} to continue.")}
 
       true ->
-        {:noreply, assign(socket, locked: false, dialog: nil, unlock_error: nil)}
+        case authorize(socket.assigns.authorize_unlock, typed) do
+          :ok -> {:noreply, assign(socket, locked: false, dialog: nil, unlock_error: nil)}
+          {:error, reason} -> {:noreply, assign(socket, :unlock_error, reason)}
+        end
     end
   end
 
   def handle_event("lock", _params, socket) do
-    if socket.assigns.lockable do
-      next_view = if socket.assigns.active_view == :new_table, do: :data, else: socket.assigns.active_view
-
-      {:noreply,
-       assign(socket,
-         locked: true,
-         editing: nil,
-         inserting: false,
-         renaming_table: false,
-         dialog: nil,
-         active_view: next_view
-       )}
+    if socket.assigns.lockable and not socket.assigns.locked do
+      if socket.assigns.on_lock, do: socket.assigns.on_lock.()
+      {:noreply, socket |> assign(:locked, true) |> clear_edits()}
     else
       {:noreply, socket}
     end
@@ -312,13 +341,15 @@ defmodule Lantern.Explorer do
 
   def handle_event("mobile_pick", %{"target" => "sql"}, socket) do
     if sql_workspace_enabled?(socket) do
-      {:noreply, socket |> assign(active_view: :sql, mobile_nav_open: false) |> ensure_schema_columns()}
+      {:noreply,
+       socket |> assign(active_view: :sql, mobile_nav_open: false) |> ensure_schema_columns()}
     else
       {:noreply, socket}
     end
   end
 
-  def handle_event("mobile_pick", %{"target" => table}, socket) when is_binary(table) and table != "" do
+  def handle_event("mobile_pick", %{"target" => table}, socket)
+      when is_binary(table) and table != "" do
     handle_event("select_table", %{"table" => table}, assign(socket, :mobile_nav_open, false))
   end
 
@@ -412,8 +443,8 @@ defmodule Lantern.Explorer do
 
   def handle_event(
         "restore_sql_state",
-        %{"saved_queries" => saved, "sql_history" => history},
-        socket
+        %{"storage_key" => key, "saved_queries" => saved, "sql_history" => history},
+        %{assigns: %{storage_key: key}} = socket
       )
       when is_list(saved) and is_list(history) do
     saved =
@@ -524,7 +555,7 @@ defmodule Lantern.Explorer do
   def handle_event("confirm_sql", _params, socket) do
     case socket.assigns.sql_pending do
       nil -> {:noreply, socket}
-      sql -> run_confirmed_sql(assign(socket, sql_pending: nil), sql)
+      sql -> run_workspace_sql(assign(socket, sql_pending: nil), sql, true)
     end
   end
 
@@ -581,6 +612,7 @@ defmodule Lantern.Explorer do
       |> assign(:sql_text, default_sql(socket.assigns.selected_schema, table))
       |> assign(:sql_columns, [])
       |> assign(:sql_rows, [])
+      |> assign(:sql_truncated, false)
       |> assign(:sql_duration_ms, nil)
       |> assign(:sql_error, nil)
       |> assign(:sort_by, nil)
@@ -753,6 +785,7 @@ defmodule Lantern.Explorer do
         |> assign(:sql_text, default_sql(schema, table))
         |> assign(:sql_columns, [])
         |> assign(:sql_rows, [])
+        |> assign(:sql_truncated, false)
         |> assign(:sql_duration_ms, nil)
         |> assign(:sql_error, nil)
         |> assign(:safe_filters, [%{column: fk_column, op: "eq", value: value}])
@@ -893,12 +926,14 @@ defmodule Lantern.Explorer do
   def handle_event("apply_pending", _params, socket) do
     pending = socket.assigns.pending_changes
 
-    case Lantern.apply_changes(
-           socket.assigns.source,
-           socket.assigns.selected_table,
-           pending,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, Enum.map(pending, & &1.action), fn ->
+           Lantern.apply_changes(
+             socket.assigns.source,
+             socket.assigns.selected_table,
+             pending,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       {:ok, _count} ->
         Enum.each(pending, fn
           %{action: :update, key: key, changes: changes} ->
@@ -916,7 +951,12 @@ defmodule Lantern.Explorer do
 
         {:noreply,
          socket
-         |> assign(pending_changes: [], show_pending_sql: false, editing: nil, selected: MapSet.new())
+         |> assign(
+           pending_changes: [],
+           show_pending_sql: false,
+           editing: nil,
+           selected: MapSet.new()
+         )
          |> load_rows()
          |> clear_error()}
 
@@ -966,9 +1006,11 @@ defmodule Lantern.Explorer do
       |> Enum.reject(fn {_col, val} -> is_nil(val) end)
       |> Map.new()
 
-    case Lantern.insert(socket.assigns.source, socket.assigns.selected_table, values,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, :insert, fn ->
+           Lantern.insert(socket.assigns.source, socket.assigns.selected_table, values,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       {:ok, row} ->
         notify_change(socket, :insert, socket.assigns.selected_table, %{values: values, row: row})
         {:noreply, socket |> assign(:inserting, false) |> load_rows() |> clear_error()}
@@ -1052,12 +1094,16 @@ defmodule Lantern.Explorer do
     name = Map.get(params, "table", "")
     columns = parse_columns(params)
 
-    case Lantern.create_table(socket.assigns.source, name, columns,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, :create_table, fn ->
+           Lantern.create_table(socket.assigns.source, name, columns,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       :ok ->
         notify_change(socket, :create_table, name, %{columns: columns})
-        {:noreply, socket |> assign(active_view: :data, schema_columns: []) |> reload_tables(name)}
+
+        {:noreply,
+         socket |> assign(active_view: :data, schema_columns: []) |> reload_tables(name)}
 
       {:error, reason} ->
         {:noreply,
@@ -1088,9 +1134,11 @@ defmodule Lantern.Explorer do
       nullable: Map.get(params, "nullable", "true") == "true"
     }
 
-    case Lantern.add_column(socket.assigns.source, socket.assigns.selected_table, column,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, :add_column, fn ->
+           Lantern.add_column(socket.assigns.source, socket.assigns.selected_table, column,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       :ok ->
         notify_change(socket, :add_column, socket.assigns.selected_table, %{column: column})
 
@@ -1115,125 +1163,44 @@ defmodule Lantern.Explorer do
     type = ddl_type(params)
     nullable = Map.get(params, "nullable", "false") == "true"
     meta = socket.assigns.col_meta[from]
-    source = socket.assigns.source
-    table = socket.assigns.selected_table
-    opts = [schema: socket.assigns.selected_schema]
+    target = if to == "", do: from, else: to
 
     result =
-      with :ok <-
-             if(to != "" and to != from,
-               do: Lantern.rename_column(source, table, from, to, opts),
-               else: :ok
-             ),
-           target_col = if(to != "", do: to, else: from),
+      with :ok <- if(target != from, do: rename_step(socket, from, target), else: :ok),
            :ok <-
              if(is_nil(meta) or base_type(meta.type) != type,
-               do: Lantern.alter_column_type(source, table, target_col, type, opts),
-               else: :ok
-             ),
-           :ok <-
-             if(is_nil(meta) or meta.nullable != nullable,
-               do: Lantern.set_column_nullable(source, table, target_col, nullable, opts),
+               do: type_step(socket, target, type),
                else: :ok
              ) do
-        {:ok, target_col}
+        if is_nil(meta) or meta.nullable != nullable,
+          do: nullable_step(socket, target, nullable),
+          else: :ok
       end
 
-    case result do
-      {:ok, target_col} ->
-        notify_change(socket, :alter_column, table, %{
-          from: from,
-          name: target_col,
-          type: type,
-          nullable: nullable
-        })
-
-        {:noreply,
-         socket
-         |> assign(:schema_columns, [])
-         |> load_schema()
-         |> load_rows()
-         |> load_table_info()
-         |> clear_error()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, :error, humanize(reason))}
-    end
+    finish_column_change(socket, result)
   end
 
   def handle_event("alter_column", params, socket) do
     column = Map.get(params, "column", "")
-    type = ddl_type(params)
-    nullable = Map.get(params, "nullable", "false") == "true"
 
     result =
-      with :ok <-
-             Lantern.alter_column_type(
-               socket.assigns.source,
-               socket.assigns.selected_table,
-               column,
-               type,
-               schema: socket.assigns.selected_schema
-             ),
-           :ok <-
-             Lantern.set_column_nullable(
-               socket.assigns.source,
-               socket.assigns.selected_table,
-               column,
-               nullable,
-               schema: socket.assigns.selected_schema
-             ) do
-        :ok
+      with :ok <- type_step(socket, column, ddl_type(params)) do
+        nullable_step(socket, column, params["nullable"] == "true")
       end
 
-    case result do
-      :ok ->
-        notify_change(socket, :alter_column, socket.assigns.selected_table, %{
-          column: column,
-          type: type,
-          nullable: nullable
-        })
-
-        {:noreply,
-         socket
-         |> assign(:schema_columns, [])
-         |> load_schema()
-         |> load_rows()
-         |> load_table_info()
-         |> clear_error()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, :error, humanize(reason))}
-    end
+    finish_column_change(socket, result)
   end
 
   def handle_event("rename_column", %{"from" => from, "name" => to}, socket) do
-    case Lantern.rename_column(socket.assigns.source, socket.assigns.selected_table, from, to,
-           schema: socket.assigns.selected_schema
-         ) do
-      :ok ->
-        notify_change(socket, :rename_column, socket.assigns.selected_table, %{
-          from: from,
-          to: to
-        })
-
-        {:noreply,
-         socket
-         |> assign(:schema_columns, [])
-         |> load_schema()
-         |> load_rows()
-         |> load_table_info()
-         |> clear_error()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, :error, humanize(reason))}
-    end
+    finish_column_change(socket, rename_step(socket, from, to))
   end
 
   def handle_event("drop_column", %{"column" => column}, socket) do
-    case Lantern.drop_column(socket.assigns.source, socket.assigns.selected_table, column,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, :drop_column, fn ->
+           Lantern.drop_column(socket.assigns.source, socket.assigns.selected_table, column,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       :ok ->
         notify_change(socket, :drop_column, socket.assigns.selected_table, %{column: column})
 
@@ -1251,9 +1218,14 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("drop_constraint", %{"constraint" => constraint}, socket) do
-    case Lantern.drop_constraint(socket.assigns.source, socket.assigns.selected_table, constraint,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, :drop_constraint, fn ->
+           Lantern.drop_constraint(
+             socket.assigns.source,
+             socket.assigns.selected_table,
+             constraint,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       :ok ->
         notify_change(socket, :drop_constraint, socket.assigns.selected_table, %{
           constraint: constraint
@@ -1270,13 +1242,15 @@ defmodule Lantern.Explorer do
     columns = params |> Map.get("columns", "") |> parse_column_list()
     index_name = Map.get(params, "name", "")
 
-    case Lantern.create_index(
-           socket.assigns.source,
-           socket.assigns.selected_table,
-           index_name,
-           columns,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, :create_index, fn ->
+           Lantern.create_index(
+             socket.assigns.source,
+             socket.assigns.selected_table,
+             index_name,
+             columns,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       :ok ->
         notify_change(socket, :create_index, socket.assigns.selected_table, %{
           name: index_name,
@@ -1291,7 +1265,11 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("drop_index", %{"index" => index}, socket) do
-    case Lantern.drop_index(socket.assigns.source, index, schema: socket.assigns.selected_schema) do
+    case authorized_write(socket, :drop_index, fn ->
+           Lantern.drop_index(socket.assigns.source, index,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       :ok ->
         notify_change(socket, :drop_index, socket.assigns.selected_table, %{index: index})
         {:noreply, socket |> load_table_info() |> clear_error()}
@@ -1302,11 +1280,13 @@ defmodule Lantern.Explorer do
   end
 
   def handle_event("open_rename_table", _params, socket) do
-    {:noreply, assign(socket, renaming_table: true, editing: nil, inserting: false) |> clear_error()}
+    {:noreply,
+     assign(socket, renaming_table: true, editing: nil, inserting: false) |> clear_error()}
   end
 
   def handle_event("start_rename_table", _params, socket) do
-    {:noreply, assign(socket, renaming_table: true, editing: nil, inserting: false) |> clear_error()}
+    {:noreply,
+     assign(socket, renaming_table: true, editing: nil, inserting: false) |> clear_error()}
   end
 
   def handle_event("cancel_rename_table", _params, socket) do
@@ -1316,9 +1296,11 @@ defmodule Lantern.Explorer do
   def handle_event("rename_table", %{"name" => new_name}, socket) do
     old_name = socket.assigns.selected_table
 
-    case Lantern.rename_table(socket.assigns.source, old_name, new_name,
-           schema: socket.assigns.selected_schema
-         ) do
+    case authorized_write(socket, :rename_table, fn ->
+           Lantern.rename_table(socket.assigns.source, old_name, new_name,
+             schema: socket.assigns.selected_schema
+           )
+         end) do
       :ok ->
         notify_change(socket, :rename_table, new_name, %{from: old_name, to: new_name})
 
@@ -1340,13 +1322,15 @@ defmodule Lantern.Explorer do
     table = socket.assigns.selected_table
 
     cond do
-      Map.has_key?(params, "confirm") and String.trim(params["confirm"] || "") != table ->
+      not is_binary(table) or params["confirm"] != table ->
         {:noreply, assign(socket, :drop_error, "Type #{table} to confirm.")}
 
       true ->
-        case Lantern.drop_table(socket.assigns.source, table,
-               schema: socket.assigns.selected_schema
-             ) do
+        case authorized_write(socket, :drop_table, fn ->
+               Lantern.drop_table(socket.assigns.source, table,
+                 schema: socket.assigns.selected_schema
+               )
+             end) do
           :ok ->
             notify_change(socket, :drop_table, table, %{})
 
@@ -1439,37 +1423,46 @@ defmodule Lantern.Explorer do
 
   defp ensure_schema_columns(socket), do: socket
 
-  defp run_workspace_sql(socket, sql) do
+  defp run_workspace_sql(socket, sql, confirmed \\ false) do
+    a = socket.assigns
+    read_only = write_blocked?(a) or a.sql_mode == :read_only
+
     cond do
       not sql_workspace_enabled?(socket) ->
         {:noreply, socket}
 
-      (write_blocked?(socket.assigns) or socket.assigns.sql_mode == :read_only) and
-          not read_only_sql?(sql) ->
-        {:noreply, assign(socket, sql_text: sql, sql_error: "SQL workspace is in read-only mode")}
-
-      socket.assigns.sql_mode == :guarded and destructive_sql?(sql) ->
+      not confirmed and not read_only and a.sql_mode == :guarded and destructive_sql?(sql) ->
         {:noreply, assign(socket, sql_text: sql, sql_pending: sql)}
 
       true ->
-        execute_workspace_sql(socket, sql)
+        execute_workspace_sql(socket, sql, read_only)
     end
   end
 
-  defp run_confirmed_sql(socket, sql) do
-    if write_blocked?(socket.assigns) and not read_only_sql?(sql) do
-      {:noreply, assign(socket, sql_text: sql, sql_error: "SQL workspace is in read-only mode")}
-    else
-      execute_workspace_sql(socket, sql)
-    end
-  end
+  defp execute_workspace_sql(socket, sql, read_only) do
+    a = socket.assigns
 
-  defp execute_workspace_sql(socket, sql) do
-    case Lantern.run_query(socket.assigns.source, sql) do
-      {:ok, %{columns: columns, rows: rows} = result} ->
-        if not read_only_sql?(sql) do
-          notify_change(socket, :sql, nil, %{sql: sql, row_count: length(rows)})
+    result =
+      with :ok <- if(read_only, do: :ok, else: authorize(a.authorize_change, :sql)) do
+        response = Lantern.run_query(a.source, sql, [read_only: read_only] ++ a.limits)
+
+        if a.on_query do
+          count =
+            case response do
+              {:ok, result} -> length(result.rows)
+              {:error, _} -> nil
+            end
+
+          a.on_query.(%{sql: sql, read_only: read_only, row_count: count})
         end
+
+        response
+      end
+
+    case result do
+      {:ok, %{columns: columns, rows: rows} = result} ->
+        unless read_only,
+          do: notify_change(socket, :sql, nil, %{sql: sql, row_count: length(rows)})
 
         history =
           [sql | socket.assigns.sql_history]
@@ -1482,7 +1475,8 @@ defmodule Lantern.Explorer do
            sql_text: sql,
            sql_columns: columns,
            sql_rows: rows,
-           sql_duration_ms: Map.get(result, :duration_ms),
+           sql_duration_ms: result.duration_ms,
+           sql_truncated: result.truncated,
            sql_error: nil,
            sql_history: history
          )
@@ -1498,16 +1492,17 @@ defmodule Lantern.Explorer do
   defp load_rows(socket) do
     a = socket.assigns
 
-    opts = [
-      schema: a.selected_schema,
-      where_clause: if(a.allow_raw_filter, do: a.where_clause, else: nil),
-      filters: safe_filters(a.safe_filters),
-      sort_by: a.sort_by,
-      sort_dir: a.sort_dir,
-      count: if(a.show_row_count, do: :exact, else: false),
-      limit: @page_size,
-      offset: a.page * @page_size
-    ]
+    opts =
+      [
+        schema: a.selected_schema,
+        where_clause: if(a.allow_raw_filter, do: a.where_clause, else: nil),
+        filters: safe_filters(a.safe_filters),
+        sort_by: a.sort_by,
+        sort_dir: a.sort_dir,
+        count: if(a.show_row_count, do: :exact, else: false),
+        limit: a.page_size,
+        offset: a.page * a.page_size
+      ] ++ a.limits
 
     case Lantern.query(a.source, a.selected_table, opts) do
       {:ok, %{columns: cols, rows: rows, count: count, count_kind: count_kind}} ->
@@ -1533,6 +1528,67 @@ defmodule Lantern.Explorer do
   # Helpers
   # ---------------------------------------------------------------------------
 
+  defp authorize(nil, _), do: :ok
+
+  defp authorize(callback, arg) do
+    case callback.(arg) do
+      :ok -> :ok
+      {:error, message} when is_binary(message) -> {:error, message}
+      _ -> {:error, "Not authorized"}
+    end
+  end
+
+  defp authorized_write(socket, actions, write) do
+    result =
+      Enum.reduce_while(List.wrap(actions), :ok, fn action, :ok ->
+        case authorize(socket.assigns.authorize_change, action) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      end)
+
+    with :ok <- result, do: write.()
+  end
+
+  defp rename_step(socket, from, to) do
+    column_step(socket, :rename_column, %{from: from, to: to}, fn a ->
+      Lantern.rename_column(a.source, a.selected_table, from, to, schema: a.selected_schema)
+    end)
+  end
+
+  defp type_step(socket, column, type) do
+    column_step(socket, :alter_column, %{column: column, type: type}, fn a ->
+      Lantern.alter_column_type(a.source, a.selected_table, column, type,
+        schema: a.selected_schema
+      )
+    end)
+  end
+
+  defp nullable_step(socket, column, nullable) do
+    column_step(socket, :alter_column, %{column: column, nullable: nullable}, fn a ->
+      Lantern.set_column_nullable(a.source, a.selected_table, column, nullable,
+        schema: a.selected_schema
+      )
+    end)
+  end
+
+  defp column_step(socket, action, details, write) do
+    with :ok <- authorize(socket.assigns.authorize_change, action),
+         :ok <- write.(socket.assigns) do
+      notify_change(socket, action, socket.assigns.selected_table, details)
+    end
+  end
+
+  defp finish_column_change(socket, result) do
+    socket =
+      socket |> assign(:schema_columns, []) |> load_schema() |> load_rows() |> load_table_info()
+
+    case result do
+      :ok -> {:noreply, clear_error(socket)}
+      {:error, reason} -> {:noreply, assign(socket, :error, humanize(reason))}
+    end
+  end
+
   defp write_blocked?(assigns),
     do: assigns.read_only or (assigns.lockable and assigns.locked)
 
@@ -1553,6 +1609,7 @@ defmodule Lantern.Explorer do
   defp sql_workspace_enabled?(socket),
     do: socket.assigns.allow_sql_workspace and socket.assigns.sql_mode != :off
 
+  defp normalize_sql_mode(mode) when mode in [:off, "off"], do: :off
   defp normalize_sql_mode(mode) when mode in [:trusted, "trusted"], do: :trusted
 
   defp normalize_sql_mode(mode) when mode in [:read_only, "read_only", "read-only"],
@@ -1567,13 +1624,6 @@ defmodule Lantern.Explorer do
     |> String.trim_leading()
     |> String.downcase()
     |> then(&(not String.starts_with?(&1, "select") and not String.starts_with?(&1, "explain")))
-  end
-
-  defp read_only_sql?(sql) do
-    sql
-    |> String.trim_leading()
-    |> String.downcase()
-    |> then(&(String.starts_with?(&1, "select") or String.starts_with?(&1, "explain")))
   end
 
   # Best-effort detector for statements the `:guarded` SQL mode holds for an
@@ -1601,6 +1651,7 @@ defmodule Lantern.Explorer do
 
   defp persist_sql_state(socket) do
     push_event(socket, "lantern:persist-sql-state", %{
+      storage_key: socket.assigns.storage_key,
       saved_queries: socket.assigns.saved_queries,
       sql_history: socket.assigns.sql_history
     })
@@ -1613,10 +1664,14 @@ defmodule Lantern.Explorer do
           cols
 
         _ ->
-          Enum.map(assigns.columns, &%{table: assigns.selected_table, name: &1.name, type: &1.type})
+          Enum.map(
+            assigns.columns,
+            &%{table: assigns.selected_table, name: &1.name, type: &1.type}
+          )
       end
 
-    tables = Enum.map(assigns.tables ++ assigns.views, &%{schema: assigns.selected_schema, name: &1})
+    tables =
+      Enum.map(assigns.tables ++ assigns.views, &%{schema: assigns.selected_schema, name: &1})
 
     %{
       schemas: assigns.schemas,
@@ -2348,15 +2403,15 @@ defmodule Lantern.Explorer do
     end
   end
 
-  defp total_pages(nil), do: nil
-  defp total_pages(count) when count <= 0, do: 1
-  defp total_pages(count), do: div(count - 1, @page_size) + 1
+  defp total_pages(nil, _), do: nil
+  defp total_pages(count, _) when count <= 0, do: 1
+  defp total_pages(count, size), do: div(count - 1, size) + 1
 
   defp page_label(page, nil, _kind), do: "Page #{page + 1}"
   defp page_label(page, pages, _kind), do: "Page #{page + 1} of #{pages}"
 
-  defp next_disabled?(_page, _pages, :none, rows), do: length(rows) < @page_size
-  defp next_disabled?(page, pages, _kind, _rows), do: page + 1 >= pages
+  defp next_disabled?(_page, _pages, :none, rows, size), do: length(rows) < size
+  defp next_disabled?(page, pages, _kind, _rows, _size), do: page + 1 >= pages
 
   defp humanize(reason) when is_binary(reason), do: reason
   defp humanize(:no_primary_key), do: "This table has no primary key, so rows cannot be edited."
@@ -2529,8 +2584,7 @@ defmodule Lantern.Explorer do
         insertable: assigns.result_columns != [] and not blocked? and not is_view?,
         sql_enabled?: assigns.allow_sql_workspace and assigns.sql_mode != :off,
         active_filters: safe_filters(assigns.safe_filters),
-        page_size: @page_size,
-        pages: total_pages(assigns.count),
+        pages: total_pages(assigns.count, assigns.page_size),
         visible_result_columns: visible_columns(assigns.result_columns, assigns.hidden_columns),
         sql_error_token: sql_error_token(assigns.sql_error)
       )
@@ -2544,6 +2598,7 @@ defmodule Lantern.Explorer do
         @fullscreen && "lt-fullscreen",
         @lockable and not @locked and not @read_only && "lt-unlocked"
       ]}
+      data-storage-key={@storage_key}
       data-theme={@theme}
       style={root_style(@editor_font_size, @style)}
       role="region"
@@ -2785,6 +2840,7 @@ defmodule Lantern.Explorer do
                 sql_error_token={@sql_error_token}
                 sql_columns={@sql_columns}
                 sql_rows={@sql_rows}
+                sql_truncated={@sql_truncated}
                 sql_duration_ms={@sql_duration_ms}
                 sql_query_name={@sql_query_name}
                 sql_chart_open={@sql_chart_open}
@@ -3401,7 +3457,7 @@ defmodule Lantern.Explorer do
                     phx-click="page"
                     phx-value-dir="next"
                     phx-target={@myself}
-                    disabled={next_disabled?(@page, @pages, @count_kind, @rows)}
+                    disabled={next_disabled?(@page, @pages, @count_kind, @rows, @page_size)}
                   >
                     Next <.icon name="hero-chevron-right" class="lt-icon lt-icon-xs" />
                   </button>
@@ -3618,7 +3674,13 @@ defmodule Lantern.Explorer do
   defp row_panel(assigns) do
     assigns =
       assign(assigns,
-        pk_label: row_pk_display(assigns.row, assigns.result_columns, assigns.primary_keys, assigns.col_meta),
+        pk_label:
+          row_pk_display(
+            assigns.row,
+            assigns.result_columns,
+            assigns.primary_keys,
+            assigns.col_meta
+          ),
         form_id: "#{assigns.dom_id}-row-panel-#{assigns.row_index}"
       )
 
@@ -4274,7 +4336,7 @@ defmodule Lantern.Explorer do
       <span class="lt-mu lt-hide-s">
         <%= cond do %>
           <% @write_blocked? or @sql_mode == :read_only -> %>
-            Read only: SELECT and EXPLAIN.
+            Read-only transaction.
           <% @sql_mode == :guarded -> %>
             Writing is on{target_suffix(@target_label, "for")}. DROP, TRUNCATE, and DELETE or UPDATE without WHERE ask first.
           <% true -> %>
@@ -4347,7 +4409,7 @@ defmodule Lantern.Explorer do
     <%= if @sql_columns != [] do %>
       <div class="lt-footer lt-sql-result-bar">
         <span class="lt-num">
-          {if @sql_duration_ms, do: "#{@sql_duration_ms} ms · ", else: ""}{format_number(length(@sql_rows))} {if length(@sql_rows) == 1, do: "row", else: "rows"}
+          {if @sql_truncated, do: "Row limit reached · "}{if @sql_duration_ms, do: "#{@sql_duration_ms} ms · ", else: ""}{format_number(length(@sql_rows))} {if length(@sql_rows) == 1, do: "row", else: "rows"}
         </span>
         <span class="lt-sp"></span>
         <button type="button" class="lt-btn lt-btn-ghost" phx-click="copy_sql_json" phx-target={@myself}>
