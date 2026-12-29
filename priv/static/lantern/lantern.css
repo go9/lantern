@@ -761,13 +761,11 @@
     margin: 3px 0 0;
     font-family: var(--lt-mono);
     font-size: 12px;
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  .lantern .lt-row-dd-edit {
-    font-family: inherit !important;
-    white-space: normal !important;
-  }
+  /* Only the value keeps its own line breaks, not the markup around it. */
+  .lantern .lt-row-val { white-space: pre-wrap; }
+  .lantern .lt-row-dd-edit { font-family: inherit !important; }
   .lantern .lt-row-json {
     margin: 0;
     padding: 6px 8px;
@@ -796,6 +794,7 @@
     align-items: start;
   }
   .lantern .lt-field .lt-input { width: 100%; }
+  .lantern .lt-field textarea.lt-input { height: auto; padding: 4px 8px; resize: vertical; }
   .lantern .lt-null {
     height: 28px;
     padding: 0 6px;
